@@ -2018,7 +2018,7 @@ fn mkdir_in_shortform_directory() {
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
         assert!(
-            paths.contains(&"newdir".to_string()),
+            paths.iter().any(|p| p == "newdir"),
             "newdir exists: {paths:?}"
         );
     });

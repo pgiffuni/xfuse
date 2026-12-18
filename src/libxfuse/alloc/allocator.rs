@@ -6866,7 +6866,6 @@ pub(crate) mod t {
     /// a node.
     ///
     /// What is read out is which counters moved when that entry was consumed.
-
     #[test]
     fn a_split_takes_a_node_from_the_free_list() {
         let Some(golden) = crate::libxfuse::alloc::golden("xfsv4.img") else {
