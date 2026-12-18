@@ -33,7 +33,7 @@ byteorder = "1.4.3"
 cfg-if = "1.0"
 crc = "2.0.0"
 enum_dispatch = "0.3.12"
-fuser = { version = "=0.18.0", features = ["libfuse"] }
+fuser = { version = "=0.19.0", features = ["libfuse"] }
 libc = "0.2.154"
 nix = { version = "0.31.3", features = [ "ioctl", "process" ] }
 num-derive = "0.4.2"

@@ -54,6 +54,7 @@ use fuser::{
     KernelConfig,
     LockOwner,
     OpenFlags,
+    Owner,
     RenameFlags,
     ReplyAttr,
     ReplyBmap,
@@ -182,7 +183,7 @@ struct OpenFile {
 /// All mutable state of a mounted volume.
 ///
 /// This is kept inside a `Mutex` so that `Volume` can implement
-/// `Filesystem` with `&self` methods (required by fuser 0.18).  Locking
+/// `Filesystem` with `&self` methods (required by fuser 0.17 and later).  Locking
 /// `state` is protected by an `RwLock` so that read-only FUSE operations
 /// (`getattr`, `read`, `readdir`, `readlink`, `bmap`, `getxattr`, `listxattr`)
 /// can run concurrently via shared read locks, while mutating operations
@@ -628,16 +629,6 @@ impl State {
         } else {
             xfs_ino
         }
-    }
-
-    /// Current UID from the request context (placeholder: use root).
-    fn current_uid(&self) -> u32 {
-        0
-    }
-
-    /// Current GID from the request context (placeholder: use root).
-    fn current_gid(&self) -> u32 {
-        0
     }
 
     /// Overwrite part of an existing file.
@@ -1609,6 +1600,11 @@ impl State {
 }
 
 impl Filesystem for Volume {
+    // `statx`, `tmpfile` and `syncfs` are not overridden.  None of them existed
+    // in fuser 0.18, so their default `ENOSYS` reply is the behavior callers
+    // already had: `statx` falls back to `getattr`, `O_TMPFILE` returns
+    // `EOPNOTSUPP`, and `syncfs` is advisory.  Implementing them would add
+    // filesystem functionality this task does not ask for.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let s = &mut *self.state.write().unwrap();
         match s.open_files.get_mut(&u64::from(parent)) {
@@ -1714,6 +1710,11 @@ impl Filesystem for Volume {
         mode: u32,
         _umask: u32,
         _flags: i32,
+        // xfuse never negotiates FUSE_HANDLE_KILLPRIV_V2 in `init`, so the
+        // kernel never sets this; it clears suid/sgid itself via the VFS.  The
+        // parameter is accepted to satisfy the trait and deliberately ignored.
+        _kill_suid_gid: bool,
+        owner: Owner,
         reply: ReplyCreate,
     ) {
         let s = &mut *self.state.write().unwrap();
@@ -1735,6 +1736,15 @@ impl Filesystem for Volume {
             return;
         }
 
+        // The new inode's owner comes from the `Owner` the kernel passes to this
+        // request, not from the daemon's credentials and not from the caller's
+        // ids read back off the request.  The kernel computes the owner (it
+        // accounts for setgid inheritance and, on an idmapped mount, the
+        // mount's idmapping) and it is the only value that is correct for
+        // every caller.  Earlier builds hard-coded both to root here, so a
+        // file or directory created by a non-root user came back owned by
+        // root; using `owner` fixes that without changing the read path.
+        //
         // Extract superblock values needed during the transaction.
         let sb = s.sb;
         let has_ftype = sb.has_ftype();
@@ -1743,8 +1753,8 @@ impl Filesystem for Volume {
         // 1. Allocate an inode number (within existing chunk if possible)
         let agno = s.alloc_group_for_new_inode(parent_ino);
         let file_mode = (mode as u16) | (S_IFREG as u16);
-        let uid = s.current_uid();
-        let gid = s.current_gid();
+        let uid = owner.uid;
+        let gid = owner.gid;
 
         let mut tx = s.begin();
         let new_xfs_ino =
@@ -1890,6 +1900,7 @@ impl Filesystem for Volume {
         mode: u32,
         _umask: u32,
         rdev: u32,
+        owner: Owner,
         reply: ReplyEntry,
     ) {
         let s = &mut *self.state.write().unwrap();
@@ -1927,8 +1938,8 @@ impl Filesystem for Volume {
         let parent_ino = s.xfs_ino(u64::from(parent));
 
         let agno = s.alloc_group_for_new_inode(parent_ino);
-        let uid = s.current_uid();
-        let gid = s.current_gid();
+        let uid = owner.uid;
+        let gid = owner.gid;
 
         let mut tx = s.begin();
         let new_xfs_ino =
@@ -2261,6 +2272,7 @@ impl Filesystem for Volume {
         name: &OsStr,
         mode: u32,
         _umask: u32,
+        owner: Owner,
         reply: ReplyEntry,
     ) {
         let s = &mut *self.state.write().unwrap();
@@ -2285,8 +2297,8 @@ impl Filesystem for Volume {
         // 1. Allocate an inode for the new directory
         let agno = s.alloc_group_for_new_inode(parent_ino);
         let dir_mode = (mode as u16) | (S_IFDIR as u16);
-        let uid = s.current_uid();
-        let gid = s.current_gid();
+        let uid = owner.uid;
+        let gid = owner.gid;
 
         let mut tx = s.begin();
         let new_xfs_ino =
@@ -2604,9 +2616,21 @@ impl Filesystem for Volume {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        // xfuse implements a plain rename and nothing more.  A rename flag that
+        // xfuse does not implement would be silently dropped, which is worse
+        // than refusing: `RENAME_NOREPLACE` promises that the target does not
+        // exist and `RENAME_EXCHANGE` promises that the two names swap, and
+        // doing either without that guarantee changes what the caller sees.
+        // Refuse rather than misbehave, matching fuser's own advice to reply
+        // EINVAL for flags a filesystem does not handle.
+        if !flags.is_empty() {
+            reply.error(Errno::EINVAL);
+            return;
+        }
         let s = &mut *self.state.write().unwrap();
         if !s.writable {
             reply.error(Errno::EROFS);
@@ -3015,6 +3039,7 @@ impl Filesystem for Volume {
         parent: INodeNo,
         name: &OsStr,
         target: &Path,
+        owner: Owner,
         reply: ReplyEntry,
     ) {
         let s = &mut *self.state.write().unwrap();
@@ -3044,8 +3069,8 @@ impl Filesystem for Volume {
         // 1. Allocate an inode for the symlink
         let agno = s.alloc_group_for_new_inode(parent_ino);
         let symlink_mode = (S_IFLNK | 0o777) as u16; // symlinks typically have 777 permissions
-        let uid = s.current_uid();
-        let gid = s.current_gid();
+        let uid = owner.uid;
+        let gid = owner.gid;
 
         let mut tx = s.begin();
         let new_xfs_ino =
@@ -3213,7 +3238,17 @@ impl Filesystem for Volume {
     }
 
     /// Open a file, handing back a handle that later operations use.
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        // Ignored: xfuse does not negotiate FUSE_HANDLE_KILLPRIV_V2 in `init`,
+        // so the kernel never clears suid/sgid on the filesystem's behalf and
+        // never reports it here.
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         let s = &mut *self.state.write().unwrap();
         if self.no_open.load(Ordering::Acquire) {
             reply.error(Errno::ENOSYS);
@@ -3303,6 +3338,9 @@ impl Filesystem for Volume {
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         flags: Option<BsdFileFlags>,
+        // Ignored: xfuse does not negotiate FUSE_HANDLE_KILLPRIV_V2 in `init`,
+        // so the kernel handles suid/sgid clearing itself and never reports it.
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let s = &mut *self.state.write().unwrap();

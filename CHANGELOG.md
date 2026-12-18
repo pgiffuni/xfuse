@@ -5,6 +5,17 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+* Dependency modernization: `fuser` is upgraded from 0.18.0 to 0.19.0.  The
+  `Filesystem` trait gained the kernel-provided `Owner` on `create`, `mknod`,
+  `mkdir` and `symlink`, a `kill_suid_gid` flag on `create`/`open`/`setattr`,
+  a `RenameFlags`/`Option<Owner>` on `rename`, and the new `statx`, `tmpfile`
+  and `syncfs` methods (all of which default to `ENOSYS` and are deliberately
+  not overridden, since none of them existed in 0.18 and the kernel falls back
+  to the existing paths).  Creation now records the owner the kernel reports
+  instead of hard-coding root, so a file or directory made by a non-root user
+  is no longer owned by root.  No other dependency changed: `nix` 0.31.3 still
+  satisfies fuser 0.19.0's `0.31.0` requirement, and the lockfile gained no
+  packages.  See the commit for the full API and testing report.
 * Read-write mounts are the default.  Writes are still limited to overwriting
   bytes that are already inside an allocated extent of an existing file;
   everything else is refused with an explanation rather than guessed at.
