@@ -2672,6 +2672,10 @@ fn cstr(path: &Path) -> std::ffi::CString {
 
 /// Rename with `renameat2` flags, returning the raw syscall result (0 on
 /// success, negative errno otherwise).  Keeps the C strings alive for the call.
+/// Linux-only: `renameat2` and the rename flags are Linux-specific; FreeBSD
+/// has `renameat` without a flags argument and no `RENAME_NOREPLACE`/
+/// `RENAME_EXCHANGE` constants, so this helper and its test are Linux-only.
+#[cfg(target_os = "linux")]
 fn renameat2_flags(from: &Path, to: &Path, flags: libc::c_uint) -> libc::c_int {
     let from = cstr(from);
     let to = cstr(to);
@@ -2685,7 +2689,8 @@ fn renameat2_flags(from: &Path, to: &Path, flags: libc::c_uint) -> libc::c_int {
         )
     };
     if ret == -1 {
-        // libc returns -1 on error and sets errno
+        // libc returns -1 on error and sets errno; Linux exposes it via
+        // __errno_location (the helper is Linux-only, so this is available).
         unsafe { -(*libc::__errno_location()) }
     } else {
         ret
@@ -2757,6 +2762,44 @@ fn created_files_and_dirs_take_the_requesting_owners() {
     );
 }
 
+/// Portable plain rename using `libc::renameat` (no flags), available on
+/// both Linux and FreeBSD.  Returns the raw syscall result (0 on success,
+/// negative errno otherwise).  On error the errno is recovered portably via
+/// `std::io::Error::last_os_error()` (which reads errno regardless of libc).
+fn renameat_no_flags(from: &Path, to: &Path) -> libc::c_int {
+    let from = cstr(from);
+    let to = cstr(to);
+    let ret = unsafe { libc::renameat(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr()) };
+    if ret == -1 {
+        -std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EINVAL) as libc::c_int
+    } else {
+        ret
+    }
+}
+
+#[test]
+fn rename_works_atomically_portably() {
+    require_fusefs!();
+    let image = writable_copy(&GOLDENWRITABLE, "rename-portable");
+
+    // Plain rename must succeed and produce the expected contents on every
+    // platform.  Uses libc::renameat (flags == 0), which exists on Linux and
+    // FreeBSD, so this is not Linux-specific.
+    with_rw_mount_at(&image, "rename-portable", |mnt| {
+        let src = mnt.join("dir/rename-portable-src.txt");
+        let dst = mnt.join("dir/rename-portable-dst.txt");
+        std::fs::write(&src, b"payload-portable").unwrap();
+
+        let ret = renameat_no_flags(&src, &dst);
+        assert_eq!(ret, 0, "plain renameat must succeed, got {ret}");
+        assert!(!src.exists(), "source must be gone after rename");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload-portable");
+    });
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn rename_with_unsupported_flags_returns_einval() {
     require_fusefs!();
@@ -2781,8 +2824,6 @@ fn rename_with_unsupported_flags_returns_einval() {
         // xfuse refuses the flag outright rather than applying NOREPLACE.  The
         // source must exist so that only the flag decision is under test.
         let src2 = mnt.join("dir/rename-src2.txt");
-        let _dst_noreplace = mnt.join("dir/rename-dst-noreplace.txt");
-        let other = mnt.join("dir/rename-other.txt");
         std::fs::write(&src2, b"x").unwrap();
         let ret = renameat2_flags(
             &src2,
