@@ -1882,11 +1882,20 @@ impl Filesystem for Volume {
         }
 
         let attr = oi.dinode.di_core.stat(new_ino).expect("new inode stat");
+        let handle = s.next_handle;
+        s.next_handle += 1;
+        s.handles.insert(
+            handle,
+            OpenFile {
+                ino:   new_ino,
+                flags: libc::O_RDWR,
+            },
+        );
         reply.created(
             &ttl,
             &attr,
             Generation(0),
-            FileHandle(0),
+            FileHandle(handle),
             FopenFlags::FOPEN_KEEP_CACHE,
         );
     }
