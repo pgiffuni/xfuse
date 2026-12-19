@@ -41,13 +41,11 @@
 
 mod util;
 
-#[cfg(target_os = "linux")]
-use std::os::unix::io::AsRawFd;
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::PermissionsExt,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
