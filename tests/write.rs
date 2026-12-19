@@ -2654,6 +2654,8 @@ fn mount_opts(image: &Path, tag: &str, extra: &[String], threads: Option<usize>)
 }
 
 /// True when `path` is a directory entry for `name` with the given owner.
+/// Linux-only: its only caller is the Linux-only ownership test.
+#[cfg(target_os = "linux")]
 fn meta_owner(path: &Path) -> (u32, u32) {
     use std::os::unix::fs::MetadataExt;
     // Use symlink_metadata to avoid following symlinks, so we get the
