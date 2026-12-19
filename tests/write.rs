@@ -2946,6 +2946,21 @@ fn flock_op(fd: std::os::fd::RawFd, operation: i32) -> i32 {
     }
 }
 
+/// Apply a flock operation, retrying a non-blocking attempt until it
+/// succeeds or `timeout` elapses, then returning the last result.  On a
+/// single-threaded FUSE daemon (FreeBSD) a *blocking* flock would stall the
+/// only worker while it waits, so tests acquire with retries instead of a
+/// bare blocking call; the dedicated threaded test covers true blocking.
+fn flock_op_until(fd: std::os::fd::RawFd, operation: i32, timeout: Duration) -> i32 {
+    let start = Instant::now();
+    let mut rc = flock_op(fd, operation);
+    while rc == -libc::EWOULDBLOCK && start.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(2));
+        rc = flock_op(fd, operation);
+    }
+    rc
+}
+
 /// Lock a file through the mount and assert the expected BSD flock(2) outcome.
 ///
 /// `ops` are applied in order on a single descriptor; the final descriptor is
@@ -2986,8 +3001,15 @@ fn flock_semantics_match_bsd() {
         // (3) Unlock the shared holders, then an exclusive lock succeeds.
         assert_eq!(flock_op(f1.as_raw_fd(), libc::LOCK_UN), 0, "unlock f1");
         assert_eq!(flock_op(f2.as_raw_fd(), libc::LOCK_UN), 0, "unlock f2");
+        // Retry non-blocking: on a single-threaded daemon (FreeBSD) a bare
+        // blocking flock would stall the only worker while waiting; the
+        // dedicated threaded test covers true blocking.
         assert_eq!(
-            flock_op(f3.as_raw_fd(), libc::LOCK_EX),
+            flock_op_until(
+                f3.as_raw_fd(),
+                libc::LOCK_EX | libc::LOCK_NB,
+                Duration::from_secs(10)
+            ),
             0,
             "exclusive lock must succeed once shared holders released"
         );
@@ -3003,7 +3025,11 @@ fn flock_semantics_match_bsd() {
         // (5) Unlock f3, then exclusive via f4 succeeds (unlock then acquire).
         assert_eq!(flock_op(f3.as_raw_fd(), libc::LOCK_UN), 0, "unlock f3");
         assert_eq!(
-            flock_op(f4.as_raw_fd(), libc::LOCK_EX),
+            flock_op_until(
+                f4.as_raw_fd(),
+                libc::LOCK_EX | libc::LOCK_NB,
+                Duration::from_secs(10)
+            ),
             0,
             "exclusive lock must succeed after unlock"
         );
@@ -3094,7 +3120,9 @@ fn flock_blocks_until_release() {
 fn flock_blocks_until_release() {
     require_fusefs!();
     let image = writable_copy(&GOLDENWRITABLE, "flock-block");
-    let _guard = serialize();
+    // NOTE: no explicit serialize() here -- with_rw_mount_at() already holds
+    // the non-reentrant serialize mutex for the whole closure, so taking it
+    // again here would deadlock the test before it ever mounts.
 
     with_rw_mount_at(&image, "flock-block", |mnt| {
         let path = mnt.join("dir/flock-block.txt");
@@ -3122,7 +3150,11 @@ fn flock_blocks_until_release() {
             "holder releases"
         );
         assert_eq!(
-            flock_op(other.as_raw_fd(), libc::LOCK_EX),
+            flock_op_until(
+                other.as_raw_fd(),
+                libc::LOCK_EX | libc::LOCK_NB,
+                Duration::from_secs(10)
+            ),
             0,
             "acquire after release"
         );
