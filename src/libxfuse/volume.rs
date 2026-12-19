@@ -3599,16 +3599,21 @@ impl Filesystem for Volume {
         reply: ReplyEmpty,
     ) {
         let ino = u64::from(ino);
+        // Normalize the lock type: the libc constants are `i32` on Linux but
+        // `i16` on FreeBSD, and `typ` is an `i32`, so cast them once here.
+        const F_RDLCK: i32 = libc::F_RDLCK as i32;
+        const F_WRLCK: i32 = libc::F_WRLCK as i32;
+        const F_UNLCK: i32 = libc::F_UNLCK as i32;
         // Only the whole-file lock types we understand; anything else is an
         // invalid operation combination.
-        if !matches!(typ, libc::F_RDLCK | libc::F_WRLCK | libc::F_UNLCK) {
+        if !matches!(typ, F_RDLCK | F_WRLCK | F_UNLCK) {
             reply.error(Errno::EINVAL);
             return;
         }
         let key = (ino, lock_owner.0);
 
         // F_UNLCK: drop the caller's lock if any, then succeed.
-        if typ == libc::F_UNLCK {
+        if typ == F_UNLCK {
             self.state.write().unwrap().flock_locks.remove(&key);
             reply.ok();
             return;
@@ -3622,10 +3627,10 @@ impl Filesystem for Volume {
         // coexist); a shared lock never conflicts with another shared lock.
         let conflicts_with = |held: i32, new: i32| -> bool {
             match (held, new) {
-                (libc::F_WRLCK, libc::F_WRLCK) => true,
-                (libc::F_WRLCK, libc::F_RDLCK) => true,
-                (libc::F_RDLCK, libc::F_WRLCK) => true,
-                (libc::F_RDLCK, libc::F_RDLCK) => false,
+                (F_WRLCK, F_WRLCK) => true,
+                (F_WRLCK, F_RDLCK) => true,
+                (F_RDLCK, F_WRLCK) => true,
+                (F_RDLCK, F_RDLCK) => false,
                 _ => false,
             }
         };
