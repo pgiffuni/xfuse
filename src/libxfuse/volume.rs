@@ -180,6 +180,18 @@ struct OpenFile {
     flags: i32,
 }
 
+/// A BSD `flock(2)` lock held on one inode by one open file description.
+///
+/// `flock` locks whole files and belong to the open file description
+/// identified by `LockOwner`, so they are keyed by `(ino, lock_owner)` rather
+/// than by the file handle (`fh`), which is recycled per `open()`.  A lock
+/// covers `[0, u64::MAX]`; `F_RDLCK` (shared) permits any number of
+/// holders, `F_WRLCK` (exclusive) forbids every other holder.
+#[derive(Debug, Clone, Copy)]
+struct FlockLock {
+    typ: i32, // F_RDLCK or F_WRLCK (F_UNLCK never stored)
+}
+
 /// All mutable state of a mounted volume.
 ///
 /// This is kept inside a `Mutex` so that `Volume` can implement
@@ -199,6 +211,11 @@ struct State {
     sb:              Sb,
     open_files:      HashMap<u64, OpenInode>,
     handles:         HashMap<u64, OpenFile>,
+    /// BSD `flock(2)` locks, keyed by `(ino, lock_owner.0)`.  Kept separate from
+    /// the POSIX record locks (`setlk`) because their semantics differ
+    /// (whole file, owned by the open file description, released by the last
+    /// descriptor of that description).  See `flock`.
+    flock_locks:     HashMap<(u64, u64), FlockLock>,
     next_handle:     u64,
     tx:              TransactionContext,
     writable:        bool,
@@ -343,6 +360,7 @@ impl Volume {
                 sb: superblock,
                 open_files,
                 handles: HashMap::new(),
+                flock_locks: HashMap::new(),
                 next_handle: 1,
                 tx,
                 writable,
@@ -3229,6 +3247,11 @@ impl Filesystem for Volume {
         }
         let _ =
             config.add_capabilities(InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_EXPORT_SUPPORT);
+        // Negotiate BSD `flock(2)` forwarding: without this the FreeBSD/Linux
+        // kernel applies flock() locally and never calls `flock()`.  The
+        // filesystem then owns cross-process/cross-handle locking (see
+        // `flock` and `flock_locks`).
+        let _ = config.add_capabilities(InitFlags::FUSE_FLOCK_LOCKS);
         Ok(())
     }
 
@@ -3539,6 +3562,124 @@ impl Filesystem for Volume {
         }
     }
 
+    /// Acquire, convert or release a BSD `flock(2)` lock.
+    ///
+    /// This implements real BSD `flock` semantics and keeps them **separate**
+    /// from POSIX record locking (`setlk`/`getlk`): a `flock` covers the whole
+    /// file and is owned by the open file description identified by `lock_owner`
+    /// (so duplicated and inherited descriptors share it, and closing a
+    /// different descriptor for the same file does not release it), whereas a
+    /// POSIX lock is per `(inode, pid, byte-range)` and released on any close.
+    ///
+    /// Semantics implemented:
+    ///   * `F_RDLCK` (shared): many holders may hold it simultaneously.
+    ///   * `F_WRLCK` (exclusive): conflicts with every other holder (shared or
+    ///     exclusive).
+    ///   * `F_UNLCK`: releases the caller's lock.
+    ///   * `sleep == false` (`LOCK_NB`): reply `EWOULDBLOCK` instead of waiting
+    ///     when a conflicting lock exists.  `EWOULDBLOCK` and `EAGAIN` are the
+    ///     same value on every supported platform, so a single errno is used.
+    ///   * `sleep == true`: block until the lock is available, without holding
+    ///     the global state lock while waiting (so unrelated requests keep
+    ///     being serviced); retry on a short backoff.
+    ///   * A lock held by the same `lock_owner` is converted in place
+    ///     (shared->exclusive or exclusive->shared), honoring contention.
+    ///   * Invalid `typ` values reply `EINVAL`.
+    ///
+    /// Locks are advisory: holding one never denies `read`/`write`.
+    fn flock(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _fh: FileHandle,
+        lock_owner: LockOwner,
+        typ: i32,
+        _pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let ino = u64::from(ino);
+        // Only the whole-file lock types we understand; anything else is an
+        // invalid operation combination.
+        if !matches!(typ, libc::F_RDLCK | libc::F_WRLCK | libc::F_UNLCK) {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+        let key = (ino, lock_owner.0);
+
+        // F_UNLCK: drop the caller's lock if any, then succeed.
+        if typ == libc::F_UNLCK {
+            self.state.write().unwrap().flock_locks.remove(&key);
+            reply.ok();
+            return;
+        }
+
+        // Would `typ` conflict with a lock of type `held` held by a
+        // *different* open file description?  An exclusive lock conflicts with
+        // every other holder (shared or exclusive); a shared lock only
+        // conflicts with an exclusive one.  Equal types conflict when the new
+        // lock is exclusive (two exclusives from different owners cannot
+        // coexist); a shared lock never conflicts with another shared lock.
+        let conflicts_with = |held: i32, new: i32| -> bool {
+            match (held, new) {
+                (libc::F_WRLCK, libc::F_WRLCK) => true,
+                (libc::F_WRLCK, libc::F_RDLCK) => true,
+                (libc::F_RDLCK, libc::F_WRLCK) => true,
+                (libc::F_RDLCK, libc::F_RDLCK) => false,
+                _ => false,
+            }
+        };
+
+        loop {
+            let blocked = {
+                let s = self.state.read().unwrap();
+                let owned = s.flock_locks.get(&key).map(|l| l.typ);
+                match owned {
+                    // We hold a lock already; converting is allowed as long as
+                    // the new type can be had.  Same type -> immediate success.
+                    Some(current) if current == typ => false,
+                    // Converting to a stronger type: check other holders.
+                    Some(_) => s.flock_locks.iter().any(|(k, l)| {
+                        k.0 == ino && k.1 != lock_owner.0 && conflicts_with(l.typ, typ)
+                    }),
+                    // No lock by this owner: check every other holder.
+                    None => s.flock_locks.iter().any(|(k, l)| {
+                        k.0 == ino && k.1 != lock_owner.0 && conflicts_with(l.typ, typ)
+                    }),
+                }
+            };
+
+            if !blocked {
+                let mut s = self.state.write().unwrap();
+                // Re-validate under the write lock so a concurrent
+                // converter/acquirer cannot slip in between the read check and
+                // the insert.
+                let still_blocked = s
+                    .flock_locks
+                    .iter()
+                    .any(|(k, l)| k.0 == ino && k.1 != lock_owner.0 && conflicts_with(l.typ, typ));
+                if still_blocked {
+                    drop(s);
+                    if !sleep {
+                        reply.error(Errno::EWOULDBLOCK);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                s.flock_locks.insert(key, FlockLock { typ });
+                reply.ok();
+                return;
+            }
+
+            if !sleep {
+                reply.error(Errno::EWOULDBLOCK);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Close a file handle.
     #[allow(clippy::too_many_arguments)]
     fn release(
@@ -3547,7 +3688,7 @@ impl Filesystem for Volume {
         ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
-        _lock_owner: Option<LockOwner>,
+        lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
@@ -3557,6 +3698,15 @@ impl Filesystem for Volume {
             warn!("inode {}: release flush failed: {e}", u64::from(ino));
         }
         s.handles.remove(&u64::from(fh));
+        // The final close of an open file description is delivered here with
+        // its `lock_owner`; drop any BSD `flock` held by that description so a
+        // closed handle cannot leave a stale lock behind.  Duplicated
+        // descriptors share the same `lock_owner`, but the kernel only sends
+        // this release when the description's last reference goes away, and
+        // an explicit `F_UNLCK` removes the lock in `flock` regardless.
+        if let Some(lo) = lock_owner {
+            s.flock_locks.remove(&(u64::from(ino), lo.0));
+        }
         reply.ok()
     }
 

@@ -66,9 +66,9 @@ struct App {
 
     /// Number of threads for the FUSE event loop.
     ///
-    /// Default: 1.  A value greater than 1 requires Linux (fuser rejects
-    /// `n_threads != 1` on other platforms).  Use `--threads=4` for
-    /// parallel request processing.
+    /// Default: 1.  A value greater than 1 requires Linux or macOS (fuser
+    /// rejects `n_threads != 1` on other platforms, e.g. FreeBSD).  Use
+    /// `--threads=4` for parallel request processing.
     #[arg(long = "threads", default_value_t = 1)]
     threads: usize,
 }
