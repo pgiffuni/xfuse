@@ -595,12 +595,11 @@ impl State {
         Ok(())
     }
 
-    /// Drop a directory inode from the open_files cache so that the next
-    /// lookup re-reads it from the image.  This must be called after any
-    /// write that modifies a directory, because the cached `Dinode` holds a
-    /// snapshot of the directory entries that subsequent lookups would see.
+    /// Re-read a directory after it has been modified, so that later lookups
+    /// see the new entries.  The inode must stay in `open_files`: the kernel
+    /// still holds a reference to it, and only `forget` may drop it.
     fn invalidate_dir_cache(&mut self, fuse_ino: u64) {
-        self.open_files.remove(&fuse_ino);
+        self.refresh_inode(fuse_ino);
     }
 
     /// Begin a transaction on the data device.
@@ -2287,6 +2286,9 @@ impl Filesystem for Volume {
             return;
         }
         s.invalidate_dir_cache(u64::from(parent));
+        if nlink > 0 {
+            s.refresh_inode(_child_ino);
+        }
 
         reply.ok();
     }
@@ -2862,6 +2864,8 @@ impl Filesystem for Volume {
         }
         s.invalidate_dir_cache(u64::from(parent));
         s.invalidate_dir_cache(u64::from(newparent));
+        let moved = s.make_fuse_ino(entry.inumber);
+        s.refresh_inode(moved);
 
         reply.ok();
     }
@@ -3047,6 +3051,8 @@ impl Filesystem for Volume {
             return;
         }
         s.invalidate_dir_cache(u64::from(newparent));
+        s.open_inode(u64::from(ino));
+        s.refresh_inode(u64::from(ino));
 
         // Return entry for new link
         let ttl = s.ttl();
