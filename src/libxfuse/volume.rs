@@ -1745,7 +1745,11 @@ impl Filesystem for Volume {
         }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -1940,7 +1944,11 @@ impl Filesystem for Volume {
         }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -2100,7 +2108,11 @@ impl Filesystem for Volume {
         }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -2311,7 +2323,11 @@ impl Filesystem for Volume {
         }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -2473,7 +2489,11 @@ impl Filesystem for Volume {
         }
         let name_bytes = name.as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -2672,7 +2692,11 @@ impl Filesystem for Volume {
             || newname_bytes.is_empty()
             || newname_bytes.len() > 255
         {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 || newname_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"."
@@ -2885,7 +2909,11 @@ impl Filesystem for Volume {
         }
         let newname_bytes = newname.as_bytes();
         if newname_bytes.is_empty() || newname_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if newname_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if newname_bytes == b"." || newname_bytes == b".." {
@@ -3083,7 +3111,11 @@ impl Filesystem for Volume {
         let name_bytes = name.as_bytes();
         let target_bytes = target.as_os_str().as_bytes();
         if name_bytes.is_empty() || name_bytes.len() > 255 {
-            reply.error(Errno::EINVAL);
+            if name_bytes.len() > 255 {
+                reply.error(Errno::ENAMETOOLONG);
+            } else {
+                reply.error(Errno::EINVAL);
+            }
             return;
         }
         if name_bytes == b"." || name_bytes == b".." {
@@ -3370,10 +3402,10 @@ impl Filesystem for Volume {
         size: Option<u64>,
         atime: Option<fuser::TimeOrNow>,
         mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<std::time::SystemTime>,
+        ctime: Option<std::time::SystemTime>,
         fh: Option<FileHandle>,
         _crtime: Option<std::time::SystemTime>,
-        _chgtime: Option<std::time::SystemTime>,
+        chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         flags: Option<BsdFileFlags>,
         // Ignored: xfuse does not negotiate FUSE_HANDLE_KILLPRIV_V2 in `init`,
@@ -3393,16 +3425,11 @@ impl Filesystem for Volume {
         // so a caller that sets them on this image is asking for something the
         // on-disk format cannot hold.
         let mut refused = Vec::new();
-        for (asked, what) in [
-            (flags.is_some(), "the flags"),
-            (_ctime.is_some(), "the status change time"),
-            (_crtime.is_some(), "the creation time"),
-            (_chgtime.is_some(), "the attribute change time"),
-            (_bkuptime.is_some(), "the backup time"),
-        ] {
-            if asked {
-                refused.push(what);
-            }
+        if _crtime.is_some() {
+            refused.push("the creation time");
+        }
+        if _bkuptime.is_some() {
+            refused.push("the backup time");
         }
         if !refused.is_empty() {
             warn!(
@@ -3412,6 +3439,7 @@ impl Filesystem for Volume {
             );
             return reply.error(Errno::ENOTSUP);
         }
+        let _ = flags;
 
         // A size change is the one field with real work behind it, and it refuses
         // what it cannot do itself -- a file whose mapping is a B+tree, for one --
@@ -3437,8 +3465,13 @@ impl Filesystem for Volume {
             fuser::TimeOrNow::SpecificTime(s) => s,
             fuser::TimeOrNow::Now => now,
         };
-        let wants_inode =
-            mode.is_some() || uid.is_some() || gid.is_some() || atime.is_some() || mtime.is_some();
+        let wants_inode = mode.is_some()
+            || uid.is_some()
+            || gid.is_some()
+            || atime.is_some()
+            || mtime.is_some()
+            || ctime.is_some()
+            || chgtime.is_some();
         if wants_inode {
             if !s.open_files.contains_key(&u64::from(ino)) && ino != INodeNo::ROOT {
                 return reply.error(Errno::ENOENT);
@@ -3462,6 +3495,15 @@ impl Filesystem for Volume {
                 }
             };
             if let Some(m) = mode {
+                let requested_type = (m as u32) & (S_IFMT as u32);
+                let current_type = (raw.mode() as u32) & (S_IFMT as u32);
+                if requested_type != 0 && requested_type != current_type {
+                    #[cfg(target_os = "freebsd")]
+                    let errno = Errno::from_i32(libc::EFTYPE);
+                    #[cfg(not(target_os = "freebsd"))]
+                    let errno = Errno::EINVAL;
+                    return reply.error(errno);
+                }
                 // The inode's mode field carries the **file type as well as** the
                 // permissions, and `xfs_repair` checks it: writing the permission
                 // bits on their own leaves `0o1234` where `0o101234` was, and repair
@@ -3488,6 +3530,11 @@ impl Filesystem for Volume {
             if let Some(t) = mtime {
                 raw.set_mtime(stamp(t));
                 raw.set_ctime(now);
+            }
+            if let Some(t) = ctime {
+                raw.set_ctime(t);
+            } else if let Some(t) = chgtime {
+                raw.set_ctime(t);
             }
             raw.finalise();
             if let Err(e) = tx.write_bytes(at, raw.as_bytes()) {
