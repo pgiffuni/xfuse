@@ -508,6 +508,62 @@ impl State {
         }
     }
 
+    /// Drop a cached inode after its last lookup and open handle disappear.
+    /// If it was unlinked, release its inode and data extents as well.
+    fn forget_inode_if_unreferenced(&mut self, ino: u64) -> FsResult<()> {
+        if self
+            .open_files
+            .get(&ino)
+            .is_some_and(|oi| oi.count != 0)
+            || self.handles.values().any(|handle| handle.ino == ino)
+        {
+            return Ok(());
+        }
+
+        let sb = self.sb;
+        let xfs_ino = self.xfs_ino(ino);
+        let inode_offset = sb.inode_offset(xfs_ino);
+        let mut tx = self.begin();
+        let bytes = tx.read_bytes(inode_offset, sb.inode_size())?;
+        let mut raw = RawDinode::from_bytes(bytes)?;
+        if raw.nlink() != 0 {
+            tx.abort();
+            self.open_files.remove(&ino);
+            return Ok(());
+        }
+
+        if let Some(extents) = raw.core_extents() {
+            for rec in extents {
+                if rec.br_blockcount == 0 {
+                    continue;
+                }
+                crate::libxfuse::alloc::allocator::free_in_group(
+                    &mut tx,
+                    &sb,
+                    sb.locate_ino(xfs_ino).agno,
+                    crate::libxfuse::alloc::free_space::FreeRun {
+                        start: rec.br_startblock as u32,
+                        len: rec.br_blockcount as u32,
+                    },
+                )?;
+            }
+        }
+        crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, xfs_ino)?;
+        raw.set_format(0);
+        raw.set_size(0);
+        raw.set_nblocks(0);
+        raw.set_nlink(0);
+        raw.set_mode(0);
+        raw.set_uid(0);
+        raw.set_gid(0);
+        raw.set_next_unlinked();
+        raw.finalise();
+        tx.write_bytes(inode_offset, raw.as_bytes())?;
+        tx.commit()?;
+        self.open_files.remove(&ino);
+        Ok(())
+    }
+
     /// Flush delayed allocation state for an inode.
     ///
     /// This is the C3 flush path: coalesce adjacent staged writes, allocate
@@ -1694,13 +1750,13 @@ impl Filesystem for Volume {
         }
         match s.open_files.get_mut(&u64::from(ino)) {
             Some(oi) => {
-                oi.count -= nlookup;
-                if oi.count == 0 {
-                    s.open_files.remove(&u64::from(ino));
-                } else {
+                oi.count = oi.count.saturating_sub(nlookup);
+                if oi.count > 0 {
                     // AFAICT the kernel will never send a partial forget.  Alert the admin if it
                     // ever happens.
                     warn!("Partial forget for ino {}", ino);
+                } else if let Err(e) = s.forget_inode_if_unreferenced(u64::from(ino)) {
+                    warn!("inode {}: cleanup after forget failed: {e}", ino);
                 }
             }
             None => warn!("Forget without lookup for inode {}", ino),
@@ -1741,10 +1797,6 @@ impl Filesystem for Volume {
         let s = &mut *self.state.write().unwrap();
         if !s.writable {
             reply.error(Errno::EROFS);
-            return;
-        }
-        if parent == INodeNo::ROOT {
-            reply.error(Errno::EPERM);
             return;
         }
         let name_bytes = name.as_bytes();
@@ -1940,10 +1992,6 @@ impl Filesystem for Volume {
         let s = &mut *self.state.write().unwrap();
         if !s.writable {
             reply.error(Errno::EROFS);
-            return;
-        }
-        if parent == INodeNo::ROOT {
-            reply.error(Errno::EPERM);
             return;
         }
         let name_bytes = name.as_bytes();
@@ -2186,7 +2234,15 @@ impl Filesystem for Volume {
             return;
         }
 
-        let open_for_child = s.open_files.contains_key(&u64::from(_child_ino));
+        let open_for_child = s
+            .handles
+            .values()
+            .any(|handle| handle.ino == u64::from(_child_ino));
+        let lookup_refs = s
+            .open_files
+            .get(&u64::from(_child_ino))
+            .map(|oi| oi.count)
+            .unwrap_or(0);
         let mut tx = s.begin();
 
         // 1. Remove directory entry from parent
@@ -2243,7 +2299,7 @@ impl Filesystem for Volume {
         child_raw.set_nlink(nlink);
 
         // 3. If link count reaches 0, free the inode and its blocks
-        if nlink == 0 && !open_for_child {
+        if nlink == 0 && !open_for_child && lookup_refs == 0 {
             // Free the inode's data blocks
             let format = child_raw.format();
             if format == XfsDinodeFmt::Extents as u8 || format == XfsDinodeFmt::Btree as u8 {
@@ -2310,7 +2366,7 @@ impl Filesystem for Volume {
             return;
         }
         s.invalidate_dir_cache(u64::from(parent));
-        if nlink > 0 {
+        if nlink > 0 || open_for_child || lookup_refs > 0 {
             s.refresh_inode(_child_ino);
         }
 
@@ -3867,6 +3923,9 @@ impl Filesystem for Volume {
         // an explicit `F_UNLCK` removes the lock in `flock` regardless.
         if let Some(lo) = lock_owner {
             s.flock_locks.remove(&(u64::from(ino), lo.0));
+        }
+        if let Err(e) = s.forget_inode_if_unreferenced(u64::from(ino)) {
+            warn!("inode {}: cleanup after release failed: {e}", ino);
         }
         reply.ok()
     }
