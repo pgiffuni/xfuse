@@ -2237,12 +2237,8 @@ impl Filesystem for Volume {
         let open_for_child = s
             .handles
             .values()
-            .any(|handle| handle.ino == u64::from(_child_ino));
-        let lookup_refs = s
-            .open_files
-            .get(&u64::from(_child_ino))
-            .map(|oi| oi.count)
-            .unwrap_or(0);
+            .any(|handle| handle.ino == _child_ino);
+        let lookup_refs = s.open_files.get(&_child_ino).map(|oi| oi.count).unwrap_or(0);
         let mut tx = s.begin();
 
         // 1. Remove directory entry from parent
