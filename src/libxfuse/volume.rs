@@ -511,24 +511,36 @@ impl State {
     /// Drop a cached inode after its last lookup and open handle disappear.
     /// If it was unlinked, release its inode and data extents as well.
     fn forget_inode_if_unreferenced(&mut self, ino: u64) -> FsResult<()> {
-        if self
-            .open_files
-            .get(&ino)
-            .is_some_and(|oi| oi.count != 0)
-            || self.handles.values().any(|handle| handle.ino == ino)
-        {
+        if self.handles.values().any(|handle| handle.ino == ino) {
             return Ok(());
         }
 
+        let lookup_refs = self.open_files.get(&ino).map(|oi| oi.count).unwrap_or(0);
         let sb = self.sb;
         let xfs_ino = self.xfs_ino(ino);
         let inode_offset = sb.inode_offset(xfs_ino);
         let mut tx = self.begin();
         let bytes = tx.read_bytes(inode_offset, sb.inode_size())?;
         let mut raw = RawDinode::from_bytes(bytes)?;
-        if raw.nlink() != 0 {
+
+        // Unlink may already have freed the inode before the final FORGET.
+        // Remove the stale cache entry instead of freeing the same inode twice.
+        if raw.mode() == 0 && raw.format() == 0 {
             tx.abort();
             self.open_files.remove(&ino);
+            return Ok(());
+        }
+
+        if raw.nlink() != 0 {
+            tx.abort();
+            if lookup_refs == 0 {
+                self.open_files.remove(&ino);
+            }
+            return Ok(());
+        }
+
+        if lookup_refs != 0 {
+            tx.abort();
             return Ok(());
         }
 
@@ -1751,12 +1763,10 @@ impl Filesystem for Volume {
         match s.open_files.get_mut(&u64::from(ino)) {
             Some(oi) => {
                 oi.count = oi.count.saturating_sub(nlookup);
-                if oi.count > 0 {
-                    // AFAICT the kernel will never send a partial forget.  Alert the admin if it
-                    // ever happens.
-                    warn!("Partial forget for ino {}", ino);
-                } else if let Err(e) = s.forget_inode_if_unreferenced(u64::from(ino)) {
-                    warn!("inode {}: cleanup after forget failed: {e}", ino);
+                if oi.count == 0 {
+                    if let Err(e) = s.forget_inode_if_unreferenced(u64::from(ino)) {
+                        warn!("inode {}: cleanup after forget failed: {e}", ino);
+                    }
                 }
             }
             None => warn!("Forget without lookup for inode {}", ino),
