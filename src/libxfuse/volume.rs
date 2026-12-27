@@ -2186,6 +2186,7 @@ impl Filesystem for Volume {
             return;
         }
 
+        let open_for_child = s.open_files.contains_key(&u64::from(_child_ino));
         let mut tx = s.begin();
 
         // 1. Remove directory entry from parent
@@ -2242,7 +2243,7 @@ impl Filesystem for Volume {
         child_raw.set_nlink(nlink);
 
         // 3. If link count reaches 0, free the inode and its blocks
-        if nlink == 0 {
+        if nlink == 0 && !open_for_child {
             // Free the inode's data blocks
             let format = child_raw.format();
             if format == XfsDinodeFmt::Extents as u8 || format == XfsDinodeFmt::Btree as u8 {
@@ -2814,11 +2815,60 @@ impl Filesystem for Volume {
             }
         };
 
-        // Check if destination name already exists
-        if dst_dir.entries.iter().any(|e| e.name == newname_bytes) {
-            tx.abort();
-            reply.error(Errno::EEXIST);
-            return;
+        // A plain rename replaces an existing non-directory destination.  XFS
+        // directory entries are also the directory's link accounting, so remove
+        // the destination entry and decrement its inode link count as part of
+        // the same transaction.
+        let dst_entry = dst_dir
+            .entries
+            .iter()
+            .find(|e| e.name == newname_bytes)
+            .cloned();
+        if let Some(ref dst) = dst_entry {
+            if dst.inumber == entry.inumber {
+                tx.abort();
+                reply.ok();
+                return;
+            }
+
+            let dst_offset = sb.inode_offset(dst.inumber);
+            let dst_bytes = match tx.read_bytes(dst_offset, parent_inode_size) {
+                Ok(b) => b,
+                Err(e) => {
+                    tx.abort();
+                    reply.error(e.to_errno());
+                    return;
+                }
+            };
+            let mut dst_raw = match RawDinode::from_bytes(dst_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    tx.abort();
+                    reply.error(e.to_errno());
+                    return;
+                }
+            };
+            let dst_mode = dst_raw.mode();
+            if (dst_mode as u32 & S_IFMT as u32) == S_IFDIR as u32 {
+                tx.abort();
+                reply.error(Errno::EISDIR);
+                return;
+            }
+            if let Err(e) = dst_dir.remove(newname_bytes) {
+                tx.abort();
+                reply.error(e.to_errno());
+                return;
+            }
+            let now = std::time::SystemTime::now();
+            dst_raw.set_nlink(dst_raw.nlink().saturating_sub(1));
+            dst_raw.set_mtime(now);
+            dst_raw.set_ctime(now);
+            dst_raw.finalise();
+            if let Err(e) = tx.write_bytes(dst_offset, dst_raw.as_bytes()) {
+                tx.abort();
+                reply.error(e.to_errno());
+                return;
+            }
         }
 
         // 3. Remove from source directory
