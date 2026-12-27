@@ -1729,7 +1729,7 @@ impl Filesystem for Volume {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         _flags: i32,
         // xfuse never negotiates FUSE_HANDLE_KILLPRIV_V2 in `init`, so the
         // kernel never sets this; it clears suid/sgid itself via the VFS.  The
@@ -1777,7 +1777,7 @@ impl Filesystem for Volume {
 
         // 1. Allocate an inode number (within existing chunk if possible)
         let agno = s.alloc_group_for_new_inode(parent_ino);
-        let file_mode = (mode as u16) | (S_IFREG as u16);
+        let file_mode = ((mode & !umask) as u16) | (S_IFREG as u16);
         let uid = owner.uid;
         let gid = owner.gid;
 
@@ -1932,7 +1932,7 @@ impl Filesystem for Volume {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         rdev: u32,
         owner: Owner,
         reply: ReplyEntry,
@@ -1981,7 +1981,14 @@ impl Filesystem for Volume {
 
         let mut tx = s.begin();
         let new_xfs_ino =
-            match State::allocate_inode_in_group(&mut tx, &sb, agno, mode as u16, uid, gid) {
+            match State::allocate_inode_in_group(
+                &mut tx,
+                &sb,
+                agno,
+                (mode & !umask) as u16,
+                uid,
+                gid,
+            ) {
                 Ok(ino) => ino,
                 Err(e) => {
                     tx.abort();
@@ -1996,7 +2003,7 @@ impl Filesystem for Volume {
         let inode_size = sb.inode_size();
         let mut raw = RawDinode::unused(inode_size);
         raw.set_version(RawDinode::version_for(inode_size));
-        raw.set_mode(mode as u16);
+        raw.set_mode((mode & !umask) as u16);
         raw.set_nlink(1);
         raw.set_uid(uid);
         raw.set_gid(gid);
@@ -2316,7 +2323,7 @@ impl Filesystem for Volume {
         parent: INodeNo,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
+        umask: u32,
         owner: Owner,
         reply: ReplyEntry,
     ) {
@@ -2345,7 +2352,7 @@ impl Filesystem for Volume {
 
         // 1. Allocate an inode for the new directory
         let agno = s.alloc_group_for_new_inode(parent_ino);
-        let dir_mode = (mode as u16) | (S_IFDIR as u16);
+        let dir_mode = ((mode & !umask) as u16) | (S_IFDIR as u16);
         let uid = owner.uid;
         let gid = owner.gid;
 
@@ -2883,6 +2890,33 @@ impl Filesystem for Volume {
                 reply.error(e.to_errno());
                 return;
             }
+        }
+
+        // Renaming changes the moved inode's change time, even though its name
+        // and link count may be unchanged.
+        let moved_offset = sb.inode_offset(entry.inumber);
+        let moved_bytes = match tx.read_bytes(moved_offset, parent_inode_size) {
+            Ok(b) => b,
+            Err(e) => {
+                tx.abort();
+                reply.error(e.to_errno());
+                return;
+            }
+        };
+        let mut moved_raw = match RawDinode::from_bytes(moved_bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                tx.abort();
+                reply.error(e.to_errno());
+                return;
+            }
+        };
+        moved_raw.set_ctime(now);
+        moved_raw.finalise();
+        if let Err(e) = tx.write_bytes(moved_offset, moved_raw.as_bytes()) {
+            tx.abort();
+            reply.error(e.to_errno());
+            return;
         }
 
         // 7. Commit
@@ -4223,6 +4257,9 @@ impl Filesystem for Volume {
                 let data_blocks: u64 = bmx.extents().iter().map(|e| e.br_blockcount).sum();
                 raw_inode.set_nblocks(data_blocks + nodes.len() as u64);
                 raw_inode.set_nextents(bmx.extents().len() as u64);
+                if !keep_size && end > raw_inode.size().try_into().unwrap_or(u64::MAX) {
+                    raw_inode.set_size(end as i64);
+                }
                 raw_inode.set_mtime(std::time::SystemTime::now());
                 raw_inode.set_ctime(std::time::SystemTime::now());
                 raw_inode.finalise();
@@ -4596,6 +4633,9 @@ impl Filesystem for Volume {
             }
 
             // Update inode metadata
+            if !keep_size && end > raw_inode.size().try_into().unwrap_or(u64::MAX) {
+                raw_inode.set_size(end as i64);
+            }
             raw_inode.set_mtime(std::time::SystemTime::now());
             raw_inode.set_ctime(std::time::SystemTime::now());
             raw_inode.finalise();
