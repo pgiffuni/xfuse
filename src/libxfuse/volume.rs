@@ -1624,6 +1624,10 @@ impl Filesystem for Volume {
     // filesystem functionality this task does not ask for.
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let s = &mut *self.state.write().unwrap();
+        if name.as_bytes().len() > 255 {
+            reply.error(Errno::ENAMETOOLONG);
+            return;
+        }
         match s.open_files.get_mut(&u64::from(parent)) {
             Some(_parent_oi) => {}
             None => {
@@ -3394,7 +3398,7 @@ impl Filesystem for Volume {
     /// of it was refused.
     fn setattr(
         &self,
-        _req: &Request,
+        req: &Request,
         ino: INodeNo,
         mode: Option<u32>,
         uid: Option<u32>,
@@ -3439,7 +3443,11 @@ impl Filesystem for Volume {
             );
             return reply.error(Errno::ENOTSUP);
         }
-        let _ = flags;
+        let wants_metadata = mode.is_some()
+            || uid.is_some()
+            || gid.is_some()
+            || chgtime.is_some()
+            || flags.is_some();
 
         // A size change is the one field with real work behind it, and it refuses
         // what it cannot do itself -- a file whose mapping is a B+tree, for one --
@@ -3471,7 +3479,8 @@ impl Filesystem for Volume {
             || atime.is_some()
             || mtime.is_some()
             || ctime.is_some()
-            || chgtime.is_some();
+            || chgtime.is_some()
+            || flags.is_some();
         if wants_inode {
             if !s.open_files.contains_key(&u64::from(ino)) && ino != INodeNo::ROOT {
                 return reply.error(Errno::ENOENT);
@@ -3494,6 +3503,13 @@ impl Filesystem for Volume {
                     return reply.error(e.to_errno());
                 }
             };
+            if wants_metadata {
+                if let Some(caller_uid) = req.uid() {
+                    if caller_uid != 0 && caller_uid != raw.uid() {
+                        return reply.error(Errno::EPERM);
+                    }
+                }
+            }
             if let Some(m) = mode {
                 let requested_type = (m as u32) & (S_IFMT as u32);
                 let current_type = (raw.mode() as u32) & (S_IFMT as u32);
@@ -3535,6 +3551,9 @@ impl Filesystem for Volume {
                 raw.set_ctime(t);
             } else if let Some(t) = chgtime {
                 raw.set_ctime(t);
+            }
+            if flags.is_some() {
+                raw.set_ctime(now);
             }
             raw.finalise();
             if let Err(e) = tx.write_bytes(at, raw.as_bytes()) {
