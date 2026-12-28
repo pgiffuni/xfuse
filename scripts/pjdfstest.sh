@@ -37,6 +37,8 @@ mkdir "$MOUNT"
 unzstd -f -o "$IMAGE" resources/xfs_writable.img.zst
 
 cleanup() {
+	# The tests run from inside the mount, which keeps it busy.
+	cd /
 	if mount | grep -Fq " on $MOUNT " 2>/dev/null; then
 		umount "$MOUNT" >/dev/null 2>&1 || true
 	fi
@@ -53,7 +55,8 @@ if [ ! -x "$XFUSE" ]; then
 	cargo build --bin xfs-fuse
 fi
 
-"$XFUSE" -f "$IMAGE" "$MOUNT" &
+# pjdfstest switches to unprivileged users, who need access to the mount.
+"$XFUSE" -f -o allow_other "$IMAGE" "$MOUNT" &
 XFUSE_PID=$!
 
 i=0
