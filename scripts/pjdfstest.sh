@@ -33,6 +33,8 @@ TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/xfuse-pjdfstest.XXXXXX")
 IMAGE="$TMPDIR/xfs_writable.img"
 MOUNT="$TMPDIR/mnt"
 mkdir "$MOUNT"
+# mktemp makes the directory root-only; unprivileged test users must pass through it.
+chmod 711 "$TMPDIR"
 
 unzstd -f -o "$IMAGE" resources/xfs_writable.img.zst
 
