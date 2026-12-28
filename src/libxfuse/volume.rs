@@ -696,6 +696,75 @@ impl State {
         Err(FsError::corrupt("directory parents form a loop"))
     }
 
+    /// Every extent of a file's data fork, unwritten ones included.
+    fn data_extents(&mut self, ino: u64) -> FsResult<Vec<BmbtRec>> {
+        let sb = self.sb;
+        let xfs_ino = self.xfs_ino(ino);
+        let at = sb.inode_offset(xfs_ino);
+        let mut tx = self.begin();
+        let raw = tx
+            .read_bytes(at, sb.inode_size())
+            .and_then(RawDinode::from_bytes);
+        tx.abort();
+        let raw = raw?;
+        if raw.format() != XfsDinodeFmt::Btree as u8 {
+            return Ok(raw.core_extents().unwrap_or_default());
+        }
+        let mut root = raw.data_btree_root()?;
+        root.set_owner(xfs_ino);
+        let (bmx, _) = root.all_extents(self.device.by_ref())?;
+        Ok(bmx.extents().to_vec())
+    }
+
+    /// Make any unwritten extent touching file blocks `[first, last)` an
+    /// ordinary one, zeroing all of it, so that data written there is read back.
+    fn convert_unwritten(&mut self, ino: u64, first: u64, last: u64) -> FsResult<()> {
+        let touches = |e: &BmbtRec| {
+            e.br_flag && e.br_startoff < last && first < e.br_startoff + e.br_blockcount
+        };
+        let mut extents = self.data_extents(ino)?;
+        if !extents.iter().any(touches) {
+            return Ok(());
+        }
+        let sb = self.sb;
+        let blocksize = u64::from(sb.sb_blocksize);
+        let at = sb.inode_offset(self.xfs_ino(ino));
+        let mut tx = self.begin();
+        let mut raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?)?;
+        if raw.format() != XfsDinodeFmt::Extents as u8 {
+            return Err(FsError::unsupported(
+                "writing into preallocated space of a file mapped by a b-tree",
+            ));
+        }
+        let zeroes = vec![0u8; blocksize as usize];
+        for e in extents.iter_mut().filter(|e| touches(e)) {
+            for i in 0..e.br_blockcount {
+                tx.write_data(sb.fsb_to_offset(e.br_startblock + i), &zeroes)?;
+            }
+            e.br_flag = false;
+        }
+        raw.set_core_extents(&extents)?;
+        raw.finalise();
+        tx.write_bytes(at, raw.as_bytes())?;
+        tx.commit()?;
+        self.refresh_inode(ino);
+        Ok(())
+    }
+
+    /// Move the end of a file up to `size` over blocks it already owns.
+    fn grow_into_allocation(&mut self, ino: u64, size: u64) -> FsResult<()> {
+        let sb = self.sb;
+        let at = sb.inode_offset(self.xfs_ino(ino));
+        let mut tx = self.begin();
+        let mut raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?)?;
+        raw.set_size(size as i64);
+        raw.finalise();
+        tx.write_bytes(at, raw.as_bytes())?;
+        tx.commit()?;
+        self.refresh_inode(ino);
+        Ok(())
+    }
+
     /// Begin a transaction on the data device.
     fn begin(&mut self) -> Transaction<'_> {
         self.tx.begin()
@@ -797,6 +866,38 @@ impl State {
             }
             size
         };
+
+        // Blocks may already be preallocated past the end.  Those are written in
+        // place; allocating over them would give the file two extents for them.
+        let old_end = size.div_ceil(blocksize);
+        let from = old_end.max(offset / blocksize);
+        let preallocated = self
+            .data_extents(ino)?
+            .into_iter()
+            .filter(|e| {
+                e.br_startoff < end.div_ceil(blocksize) && e.br_startoff + e.br_blockcount > from
+            })
+            .min_by_key(|e| e.br_startoff);
+        if let Some(e) = preallocated {
+            let start = e.br_startoff.max(old_end) * blocksize;
+            if offset < start && start > old_end * blocksize {
+                // Allocate up to the preallocation, then continue into it.
+                let n = (start - offset) as usize;
+                self.write_extending(ino, offset, start, &data[..n])?;
+                self.write_extending(ino, start, end, &data[n..])?;
+            } else {
+                let stop = end.min((e.br_startoff + e.br_blockcount) * blocksize);
+                let n = (stop - offset) as usize;
+                self.grow_into_allocation(ino, stop)?;
+                self.write_data(ino, offset, &data[..n])?;
+                if stop < end {
+                    self.write_extending(ino, stop, end, &data[n..])?;
+                }
+            }
+            return Ok(data.len() as u32);
+        }
+        // The block the write starts in may itself be unwritten.
+        self.convert_unwritten(ino, offset / blocksize, offset / blocksize + 1)?;
 
         // The blocks the write needs.  The file already owns the blocks below
         // its end, and a gap above it stays unallocated, which is what makes the
@@ -1634,6 +1735,11 @@ impl State {
         // writing the part that happens to be mapped would leave the caller
         // believing the whole write happened.
         let blocksize = u64::from(self.sb.sb_blocksize);
+        self.convert_unwritten(ino, offset / blocksize, end.div_ceil(blocksize))?;
+        let oi = self
+            .open_files
+            .get_mut(&ino)
+            .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
         let mut runs: Vec<(u64, u64, u64)> = Vec::new();
         {
             self.device.set_bufsize(self.sb.inode_size());

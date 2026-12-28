@@ -889,9 +889,12 @@ impl RawDinode {
         // file's extents are next to each other in the file and nowhere near
         // each other on the image, and joining those would tell the file that
         // its data is in blocks it is not in.
+        // A new run holds data, so it must not be joined to an unwritten one.
         let joinable = |e: &BmbtRec| {
-            (e.br_startoff + e.br_blockcount == first && e.br_startblock + e.br_blockcount == fsb)
-                || (last == e.br_startoff && fsb + len as u64 == e.br_startblock)
+            !e.br_flag &&
+                ((e.br_startoff + e.br_blockcount == first &&
+                    e.br_startblock + e.br_blockcount == fsb) ||
+                    (last == e.br_startoff && fsb + len as u64 == e.br_startblock))
         };
         let mut touching: Vec<usize> = extents
             .iter()
