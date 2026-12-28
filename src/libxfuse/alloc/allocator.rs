@@ -1417,19 +1417,33 @@ pub fn set_sb_fdblocks(
 /// tried in order, and the first that can serve does.  A group that reports
 /// itself full for a run it cannot spare is passed over, which is why the caller
 /// gets `ENOSPC` only when every group has said no.
+pub fn allocate_from(
+    transaction: &mut Transaction<'_>,
+    sb: &Sb,
+    agno: u32,
+    count: u32,
+) -> FsResult<(u32, FreeRun)> {
+    // The named group first, then the others, wrapping round.  The caller has
+    // to be told which one the run is in: its blocks are numbered within it.
+    for i in 0..sb.agcount() {
+        let group = (agno + i) % sb.agcount();
+        if let Some(run) = allocate_in_group(transaction, sb, group, count)? {
+            set_sb_fdblocks(transaction, sb, u64::from(count), 0)?;
+            return Ok((group, run));
+        }
+    }
+    Err(FsError::NoSpace)
+}
+
+/// [`allocate_from`] for tests that already know which group will serve them.
+#[cfg(test)]
 pub fn allocate(
     transaction: &mut Transaction<'_>,
     sb: &Sb,
     agno: u32,
     count: u32,
 ) -> FsResult<FreeRun> {
-    for agno in agno..sb.agcount() {
-        if let Some(run) = allocate_in_group(transaction, sb, agno, count)? {
-            set_sb_fdblocks(transaction, sb, u64::from(count), 0)?;
-            return Ok(run);
-        }
-    }
-    Err(FsError::NoSpace)
+    allocate_from(transaction, sb, agno, count).map(|(_, run)| run)
 }
 
 /// The end-to-end tests, over a real image file and a real transaction.

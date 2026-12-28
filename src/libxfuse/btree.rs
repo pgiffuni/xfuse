@@ -1526,7 +1526,7 @@ impl BtreeRoot {
         let agno = sb.locate_ino(ino).agno;
         let run_opt = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
         let run = run_opt.ok_or(libc::ENOSPC)?;
-        let leaf_block = (agno as u64 * sb.sb_agblocks as u64) + run.start as u64;
+        let leaf_block = sb.ag_block_to_fsb(agno, run.start);
 
         // Create leaf block with all extents
         let leaf = BmbtLeafBlock {
@@ -1628,7 +1628,7 @@ impl BtreeRoot {
                     let agno = (child_ptr >> sb.sb_agblklog) as u32;
                     let run_opt = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
                     let run = run_opt.ok_or(libc::ENOSPC)?;
-                    let new_block = (agno as u64 * sb.sb_agblocks as u64) + run.start as u64;
+                    let new_block = sb.ag_block_to_fsb(agno, run.start);
 
                     // Write old leaf with rightsib pointing to new leaf
                     let old_hdr = BtreeLblockHdr {
@@ -1722,7 +1722,7 @@ impl BtreeRoot {
         let agno = sb.locate_ino(ino).agno;
         let run_opt = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
         let run = run_opt.ok_or(libc::ENOSPC)?;
-        let old_root_block = (agno as u64 * sb.sb_agblocks as u64) + run.start as u64;
+        let old_root_block = sb.ag_block_to_fsb(agno, run.start);
 
         // 2. Create intermediate node from current root (now level 1)
         let old_root_intermediate = BmbtInteriorBlock {
@@ -1760,7 +1760,7 @@ impl BtreeRoot {
         // 5. Allocate block for new right sibling
         let run_opt2 = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
         let run2 = run_opt2.ok_or(libc::ENOSPC)?;
-        let right_block = (agno as u64 * sb.sb_agblocks as u64) + run2.start as u64;
+        let right_block = sb.ag_block_to_fsb(agno, run2.start);
 
         // 6. Create right sibling intermediate node
         let right_sibling = BmbtInteriorBlock {
@@ -1856,7 +1856,7 @@ impl BtreeRoot {
                     let agno = (child_ptr >> sb.sb_agblklog) as u32;
                     let run_opt = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
                     let run = run_opt.ok_or(libc::ENOSPC)?;
-                    let new_block = (agno as u64 * sb.sb_agblocks as u64) + run.start as u64;
+                    let new_block = sb.ag_block_to_fsb(agno, run.start);
 
                     // Write old leaf with rightsib pointing to new leaf
                     let old_hdr = BtreeLblockHdr {
@@ -1955,7 +1955,7 @@ impl BtreeRoot {
                     let agno = (child_ptr >> sb.sb_agblklog) as u32;
                     let run_opt = allocate_in_group(tx, sb, agno, 1).map_err(|e| e.errno())?;
                     let run = run_opt.ok_or(libc::ENOSPC)?;
-                    let new_block = (agno as u64 * sb.sb_agblocks as u64) + run.start as u64;
+                    let new_block = sb.ag_block_to_fsb(agno, run.start);
 
                     // Write the modified intermediate node with sibling pointers
                     let hdr = BtreeLblockHdr {

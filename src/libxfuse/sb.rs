@@ -915,7 +915,7 @@ impl Sb {
     /// extents, the address of a data block -- is counted from the start of the
     /// image.  Mixing the two points at the right block in the wrong group.
     pub const fn ag_block_to_fsb(&self, agno: u32, agblock: XfsAgblock) -> XfsFsblock {
-        (agno as u64 * self.sb_agblocks as u64 + agblock as u64) as XfsFsblock
+        (((agno as u64) << self.sb_agblklog) | agblock as u64) as XfsFsblock
     }
 
     /// The image offset of a block named within an allocation group.

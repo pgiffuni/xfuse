@@ -462,7 +462,7 @@ impl FormatPlan {
 
     /// The filesystem block number of a group-relative block.
     pub fn ag_block_to_fsb(&self, agno: u32, agblock: XfsAgblock) -> XfsFsblock {
-        agno as u64 * self.agblocks as u64 + agblock as u64
+        (u64::from(agno) << self.agblklog) | u64::from(agblock)
     }
 
     /// The byte offset of a group-relative block.

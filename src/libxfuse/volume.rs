@@ -644,14 +644,15 @@ impl State {
                 if rec.br_blockcount == 0 {
                     continue;
                 }
+                let mask = (1u64 << sb.sb_agblklog) - 1;
                 let run = crate::libxfuse::alloc::free_space::FreeRun {
-                    start: rec.br_startblock as u32,
+                    start: (rec.br_startblock & mask) as u32,
                     len:   rec.br_blockcount as u32,
                 };
                 crate::libxfuse::alloc::allocator::free_in_group(
                     &mut tx,
                     &sb,
-                    sb.locate_ino(xfs_ino).agno,
+                    (rec.br_startblock >> sb.sb_agblklog) as u32,
                     run,
                 )?;
             }
@@ -843,7 +844,7 @@ impl State {
     /// part way into a block still has to leave the rest of that block alone,
     /// and the transaction's writes are read-modify-write, so it does.
     fn write_extending(&mut self, ino: u64, offset: u64, end: u64, data: &[u8]) -> FsResult<u32> {
-        use crate::libxfuse::alloc::allocator::allocate;
+        use crate::libxfuse::alloc::allocator::allocate_from;
 
         // Everything needed from the superblock is taken before the
         // transaction starts, which borrows the volume.
@@ -969,7 +970,7 @@ impl State {
         // last block is in, and then round upwards.
         let mut agno = 0;
         if let Some(fsb) = first_fsb {
-            agno = (fsb / u64::from(sb.sb_agblocks)) as u32;
+            agno = (fsb >> sb.sb_agblklog) as u32;
         } else if size > 0 {
             let file = self
                 .open_files
@@ -986,7 +987,7 @@ impl State {
                     what: "the block at the end of a file has no extent".into(),
                 });
             };
-            agno = (fsb / u64::from(sb.sb_agblocks)) as u32;
+            agno = (fsb >> sb.sb_agblklog) as u32;
         }
         agno = agno.min(sb.agcount().saturating_sub(1));
 
@@ -1001,14 +1002,16 @@ impl State {
         let mut run = None;
         let mut image_offset = None;
         if needed > 0 {
-            run = Some(allocate(&mut tx, &sb, agno, needed as u32)?);
+            let (group, got) = allocate_from(&mut tx, &sb, agno, needed as u32)?;
+            agno = group;
+            run = Some(got);
             // The gap between the old end and the write, inside the first new
             // block, is not part of the file and has to read as zeroes.  A block
             // that has just been allocated holds whatever it held before.
             let block_start = first_new * blocksize;
             let gap_from = size.max(block_start);
             if gap_from < offset {
-                let at = sb.fsb_to_offset(u64::from(run.expect("just allocated").start))
+                let at = sb.fsb_to_offset(sb.ag_block_to_fsb(agno, run.expect("just allocated").start))
                     + (gap_from - block_start);
                 tx.write_bytes(at, &vec![0u8; (offset - gap_from) as usize])?;
             }
@@ -1134,8 +1137,8 @@ impl State {
                 // the state `xfs_repair` calls a node that belongs to no tree.
                 let mut leaf_fsb: Vec<u64> = vec![blocks[0]];
                 while leaf_fsb.len() < leaves.len() {
-                    let run = allocate(&mut tx, &sb, agno, 1)?;
-                    leaf_fsb.push(sb.ag_block_to_fsb(agno, run.start));
+                    let (group, run) = allocate_from(&mut tx, &sb, agno, 1)?;
+                    leaf_fsb.push(sb.ag_block_to_fsb(group, run.start));
                 }
 
                 // The chain, so a reader walking siblings finds the leaves in
@@ -1197,8 +1200,8 @@ impl State {
                     raw.set_data_btree_root(&root)?;
                     nodes = leaf_fsb.len() as u64;
                 } else {
-                    let run = allocate(&mut tx, &sb, agno, 1)?;
-                    let interior_fsb = sb.ag_block_to_fsb(agno, run.start);
+                    let (group, run) = allocate_from(&mut tx, &sb, agno, 1)?;
+                    let interior_fsb = sb.ag_block_to_fsb(group, run.start);
                     let node = BmbtInteriorBlock {
                         level: 1,
                         keys:  leaves
@@ -1275,8 +1278,8 @@ impl State {
                     nodes = 1;
 
                     // A block for the records, taken from the group like any other.
-                    let node = allocate(&mut tx, &sb, agno, 1)?;
-                    let node_fsb = sb.ag_block_to_fsb(agno, node.start);
+                    let (group, node) = allocate_from(&mut tx, &sb, agno, 1)?;
+                    let node_fsb = sb.ag_block_to_fsb(group, node.start);
 
                     // A leaf that will not hold the list is refused here rather than discovered
                     // as a write past the end of the block: the step after this is a second
@@ -4678,7 +4681,7 @@ impl Filesystem for Volume {
                         // Need to allocate - use the allocator
                         // Allocate in the same AG as the file's inode
                         let agno = sb.locate_ino(xfs_ino).agno;
-                        let run = match crate::libxfuse::alloc::allocator::allocate(
+                        let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(
                             &mut tx, &sb, agno, 1,
                         ) {
                             Ok(r) => r,
@@ -4688,7 +4691,7 @@ impl Filesystem for Volume {
                                 return;
                             }
                         };
-                        // Convert group-relative block to filesystem block: agno * sb_agblocks + agblock
+                        // The group-relative block as a filesystem block number.
                         let ag_base = u64::from(agno) << sb.sb_agblklog;
                         let fsblock = ag_base + run.start as u64;
 
@@ -4834,7 +4837,7 @@ impl Filesystem for Volume {
                 // Need to allocate a block for this file block
                 // Allocate in the same AG as the file's inode
                 let agno = sb.locate_ino(xfs_ino).agno;
-                let run = match crate::libxfuse::alloc::allocator::allocate(&mut tx, &sb, agno, 1) {
+                let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(&mut tx, &sb, agno, 1) {
                     Ok(r) => r,
                     Err(e) => {
                         tx.abort();
@@ -4904,7 +4907,7 @@ impl Filesystem for Volume {
                     if !found {
                         // Block is still a hole - allocate and zero
                         let agno = sb.locate_ino(xfs_ino).agno;
-                        let run = match crate::libxfuse::alloc::allocator::allocate(
+                        let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(
                             &mut tx, &sb, agno, 1,
                         ) {
                             Ok(r) => r,
