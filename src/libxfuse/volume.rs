@@ -210,6 +210,9 @@ struct State {
     log_device: Option<Arc<BlockDevice>>,
     sb:              Sb,
     open_files:      HashMap<u64, OpenInode>,
+    /// Inodes with no name left that the kernel still references.  They are
+    /// freed on the last `forget`, or at unmount.
+    unlinked:        std::collections::HashSet<u64>,
     handles:         HashMap<u64, OpenFile>,
     /// BSD `flock(2)` locks, keyed by `(ino, lock_owner.0)`.  Kept separate from
     /// the POSIX record locks (`setlk`) because their semantics differ
@@ -359,6 +362,7 @@ impl Volume {
                 log_device,
                 sb: superblock,
                 open_files,
+                unlinked: Default::default(),
                 handles: HashMap::new(),
                 flock_locks: HashMap::new(),
                 next_handle: 1,
@@ -600,6 +604,83 @@ impl State {
     /// still holds a reference to it, and only `forget` may drop it.
     fn invalidate_dir_cache(&mut self, fuse_ino: u64) {
         self.refresh_inode(fuse_ino);
+    }
+
+    /// Free an inode that has just lost its last name, unless the kernel still
+    /// references it, in which case `forget` will do so.
+    fn drop_unnamed(&mut self, ino: u64) {
+        if self.open_files.contains_key(&ino) {
+            self.unlinked.insert(ino);
+            self.refresh_inode(ino);
+        } else if let Err(e) = self.reclaim(ino) {
+            warn!("inode {ino}: freeing it failed: {e}");
+        }
+    }
+
+    /// Return an unlinked inode and its blocks to the free space.
+    fn reclaim(&mut self, ino: u64) -> FsResult<()> {
+        let sb = self.sb;
+        let xfs_ino = self.xfs_ino(ino);
+        let at = sb.inode_offset(xfs_ino);
+        let mut tx = self.begin();
+        let bytes = tx.read_bytes(at, sb.inode_size())?;
+        let mut raw = RawDinode::from_bytes(bytes)?;
+        let format = raw.format();
+        if format == XfsDinodeFmt::Extents as u8 || format == XfsDinodeFmt::Btree as u8 {
+            for rec in raw.core_extents().into_iter().flatten() {
+                if rec.br_blockcount == 0 {
+                    continue;
+                }
+                let run = crate::libxfuse::alloc::free_space::FreeRun {
+                    start: rec.br_startblock as u32,
+                    len:   rec.br_blockcount as u32,
+                };
+                crate::libxfuse::alloc::allocator::free_in_group(
+                    &mut tx,
+                    &sb,
+                    sb.locate_ino(xfs_ino).agno,
+                    run,
+                )?;
+            }
+        }
+        crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, xfs_ino)?;
+        raw.set_format(0);
+        raw.set_size(0);
+        raw.set_nblocks(0);
+        raw.set_nlink(0);
+        raw.set_mode(0);
+        raw.set_uid(0);
+        raw.set_gid(0);
+        raw.set_next_unlinked();
+        tx.write_bytes(at, raw.as_bytes())?;
+        tx.commit()?;
+        self.device.invalidate();
+        Ok(())
+    }
+
+    /// Whether directory `dir` is `ancestor` or lies below it.
+    fn is_within(&mut self, dir: XfsIno, ancestor: XfsIno) -> FsResult<bool> {
+        let sb = self.sb;
+        let mut cur = dir;
+        // Bounded, so that a damaged image cannot loop forever.
+        for _ in 0..4096 {
+            if cur == ancestor {
+                return Ok(true);
+            }
+            if cur == sb.sb_rootino {
+                return Ok(false);
+            }
+            let at = sb.inode_offset(cur);
+            let mut tx = self.begin();
+            let raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?);
+            tx.abort();
+            let raw = raw?;
+            if raw.format() != XfsDinodeFmt::Local as u8 {
+                return Err(FsError::unsupported("walking up a non-shortform directory".to_string()));
+            }
+            cur = ShortformDirectory::decode(&raw.data_bytes(), sb.has_ftype())?.parent;
+        }
+        Err(FsError::corrupt("directory parents form a loop"))
     }
 
     /// Begin a transaction on the data device.
@@ -1697,13 +1778,25 @@ impl Filesystem for Volume {
                 oi.count -= nlookup;
                 if oi.count == 0 {
                     s.open_files.remove(&u64::from(ino));
+                    if s.unlinked.remove(&u64::from(ino)) {
+                        if let Err(e) = s.reclaim(u64::from(ino)) {
+                            warn!("inode {ino}: freeing it failed: {e}");
+                        }
+                    }
                 } else {
-                    // AFAICT the kernel will never send a partial forget.  Alert the admin if it
-                    // ever happens.
-                    warn!("Partial forget for ino {}", ino);
+                    tracing::debug!("Partial forget for ino {}", ino);
                 }
             }
             None => warn!("Forget without lookup for inode {}", ino),
+        }
+    }
+
+    fn destroy(&self) {
+        let s = &mut *self.state.write().unwrap();
+        for ino in std::mem::take(&mut s.unlinked) {
+            if let Err(e) = s.reclaim(ino) {
+                warn!("inode {ino}: freeing it at unmount failed: {e}");
+            }
         }
     }
 
@@ -2234,59 +2327,10 @@ impl Filesystem for Volume {
         let nlink = child_raw.nlink().saturating_sub(1);
         child_raw.set_nlink(nlink);
 
-        // 3. If link count reaches 0, free the inode and its blocks
-        if nlink == 0 {
-            // Free the inode's data blocks
-            let format = child_raw.format();
-            if format == XfsDinodeFmt::Extents as u8 || format == XfsDinodeFmt::Btree as u8 {
-                if let Some(extents) = child_raw.core_extents() {
-                    for rec in extents {
-                        let start = rec.br_startblock;
-                        let len = rec.br_blockcount;
-                        if len == 0 {
-                            continue;
-                        }
-                        let run = crate::libxfuse::alloc::free_space::FreeRun {
-                            start: start as u32,
-                            len:   len as u32,
-                        };
-                        if let Err(e) = crate::libxfuse::alloc::allocator::free_in_group(
-                            &mut tx,
-                            &sb,
-                            sb.locate_ino(child_xfs_ino).agno,
-                            run,
-                        ) {
-                            tx.abort();
-                            reply.error(e.to_errno());
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Free the inode in the inobt and update AGI/SB counts
-            if let Err(e) = crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, child_xfs_ino)
-            {
-                tx.abort();
-                reply.error(e.to_errno());
-                return;
-            }
-
-            // Clear the inode's data
-            child_raw.set_format(0);
-            child_raw.set_size(0);
-            child_raw.set_nblocks(0);
-            child_raw.set_nlink(0);
-            child_raw.set_mode(0);
-            child_raw.set_uid(0);
-            child_raw.set_gid(0);
-            child_raw.set_next_unlinked();
-        } else {
-            // Just update timestamps
-            let now = std::time::SystemTime::now();
-            child_raw.set_mtime(now);
-            child_raw.set_ctime(now);
-        }
+        // 3. The inode itself is freed once nothing references it.
+        let now = std::time::SystemTime::now();
+        child_raw.set_ctime(now);
+        child_raw.finalise();
 
         // 4. Write the child inode
         let child_offset = sb.inode_offset(child_xfs_ino);
@@ -2304,6 +2348,8 @@ impl Filesystem for Volume {
         s.invalidate_dir_cache(u64::from(parent));
         if nlink > 0 {
             s.refresh_inode(_child_ino);
+        } else {
+            s.drop_unnamed(_child_ino);
         }
 
         reply.ok();
@@ -2719,6 +2765,24 @@ impl Filesystem for Volume {
         let src_parent_ino = s.xfs_ino(u64::from(parent));
         let dst_parent_ino = s.xfs_ino(u64::from(newparent));
 
+        // Refuse to move a directory into itself.
+        if parent != newparent {
+            let moving = s
+                .open_files
+                .get_mut(&u64::from(parent))
+                .and_then(|oi| {
+                    let dir = oi.dinode.get_dir(s.device.by_ref(), &sb);
+                    dir.lookup(s.device.by_ref(), &sb, name).ok()
+                });
+            if let Some(moving) = moving {
+                match s.is_within(dst_parent_ino, moving) {
+                    Ok(false) => {}
+                    Ok(true) => return reply.error(Errno::EINVAL),
+                    Err(e) => return reply.error(e.to_errno()),
+                }
+            }
+        }
+
         let mut tx = s.begin();
 
         // Read source parent directory
@@ -2807,11 +2871,62 @@ impl Filesystem for Volume {
             }
         };
 
-        // Check if destination name already exists
-        if dst_dir.entries.iter().any(|e| e.name == newname_bytes) {
-            tx.abort();
-            reply.error(Errno::EEXIST);
-            return;
+        #[allow(clippy::unnecessary_cast)]
+        let is_dir = |mode: u16| mode as u32 & S_IFMT as u32 == S_IFDIR as u32;
+        let moved_offset = sb.inode_offset(entry.inumber);
+        let mut moved_raw = match tx
+            .read_bytes(moved_offset, parent_inode_size)
+            .and_then(RawDinode::from_bytes)
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tx.abort();
+                return reply.error(e.to_errno());
+            }
+        };
+        let moving_dir = is_dir(moved_raw.mode());
+
+        // An existing destination is replaced.
+        let mut replaced: Option<(XfsIno, RawDinode, bool)> = None;
+        if let Some(old) = dst_dir.entries.iter().find(|e| e.name == newname_bytes) {
+            let old_ino = old.inumber;
+            if old_ino == entry.inumber {
+                // Two names for one file: POSIX says to do nothing.
+                tx.abort();
+                return reply.ok();
+            }
+            let raw = match tx
+                .read_bytes(sb.inode_offset(old_ino), parent_inode_size)
+                .and_then(RawDinode::from_bytes)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    tx.abort();
+                    return reply.error(e.to_errno());
+                }
+            };
+            let old_is_dir = is_dir(raw.mode());
+            let refusal = match (moving_dir, old_is_dir) {
+                (true, false) => Some(Errno::ENOTDIR),
+                (false, true) => Some(Errno::EISDIR),
+                (true, true) => {
+                    let empty = raw.format() == XfsDinodeFmt::Local as u8 &&
+                        ShortformDirectory::decode(&raw.data_bytes(), has_ftype)
+                            .map(|d| d.entries.is_empty())
+                            .unwrap_or(false);
+                    (!empty).then_some(Errno::ENOTEMPTY)
+                }
+                (false, false) => None,
+            };
+            if let Some(errno) = refusal {
+                tx.abort();
+                return reply.error(errno);
+            }
+            if let Err(e) = dst_dir.remove(newname_bytes) {
+                tx.abort();
+                return reply.error(e.to_errno());
+            }
+            replaced = Some((old_ino, raw, old_is_dir));
         }
 
         // 3. Remove from source directory
@@ -2840,6 +2955,54 @@ impl Filesystem for Volume {
         }
 
         let now = std::time::SystemTime::now();
+
+        // Each subdirectory's ".." is a link to its parent.
+        let lost_dir = matches!(replaced, Some((_, _, true)));
+        if moving_dir && !same_parent {
+            src_parent_raw.set_nlink(src_parent_raw.nlink().saturating_sub(1));
+            if !lost_dir {
+                dst_parent_raw.set_nlink(dst_parent_raw.nlink() + 1);
+            }
+        } else if lost_dir {
+            if same_parent {
+                src_parent_raw.set_nlink(src_parent_raw.nlink().saturating_sub(1));
+            } else {
+                dst_parent_raw.set_nlink(dst_parent_raw.nlink().saturating_sub(1));
+            }
+        }
+
+        // The moved inode changes, and a moved directory gets a new "..".
+        moved_raw.set_ctime(now);
+        if moving_dir && !same_parent {
+            let fixed = ShortformDirectory::decode(&moved_raw.data_bytes(), has_ftype).and_then(
+                |mut d| {
+                    d.parent = dst_parent_ino;
+                    moved_raw.set_data_bytes(&d.serialize())
+                },
+            );
+            if let Err(e) = fixed {
+                tx.abort();
+                return reply.error(e.to_errno());
+            }
+        }
+        moved_raw.finalise();
+        if let Err(e) = tx.write_bytes(moved_offset, moved_raw.as_bytes()) {
+            tx.abort();
+            return reply.error(e.to_errno());
+        }
+
+        let mut victim = None;
+        if let Some((old_ino, mut raw, old_is_dir)) = replaced {
+            let nlink = if old_is_dir { 0 } else { raw.nlink().saturating_sub(1) };
+            raw.set_nlink(nlink);
+            raw.set_ctime(now);
+            raw.finalise();
+            if let Err(e) = tx.write_bytes(sb.inode_offset(old_ino), raw.as_bytes()) {
+                tx.abort();
+                return reply.error(e.to_errno());
+            }
+            victim = Some((old_ino, nlink));
+        }
 
         if same_parent {
             // 5. Update the single parent directory (remove old name, add new name)
@@ -2894,6 +3057,14 @@ impl Filesystem for Volume {
         s.invalidate_dir_cache(u64::from(newparent));
         let moved = s.make_fuse_ino(entry.inumber);
         s.refresh_inode(moved);
+        if let Some((old_ino, nlink)) = victim {
+            let old = s.make_fuse_ino(old_ino);
+            if nlink == 0 {
+                s.drop_unnamed(old);
+            } else {
+                s.refresh_inode(old);
+            }
+        }
 
         reply.ok();
     }
@@ -3527,6 +3698,14 @@ impl Filesystem for Volume {
                 // type is kept from what the inode already had and only the
                 // permissions are taken from the request -- which is also what
                 // stops a `chmod` from turning a file into a directory.
+                // FreeBSD reserves the sticky bit on non-directories for root.
+                #[cfg(target_os = "freebsd")]
+                if m as u32 & 0o1000 != 0 &&
+                    current_type != S_IFDIR as u32 &&
+                    req.uid().is_some_and(|u| u != 0)
+                {
+                    return reply.error(Errno::from_i32(libc::EFTYPE));
+                }
                 let type_bits = raw.mode() & !0o7777;
                 raw.set_mode(type_bits | ((m as u16) & 0o7777));
                 raw.set_ctime(now);
