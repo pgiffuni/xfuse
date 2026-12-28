@@ -3745,10 +3745,13 @@ impl Filesystem for Volume {
                 raw.set_mtime(stamp(t));
                 raw.set_ctime(now);
             }
-            if let Some(t) = ctime {
+            if let Some(t) = chgtime {
                 raw.set_ctime(t);
-            } else if let Some(t) = chgtime {
-                raw.set_ctime(t);
+            } else if ctime.is_some() {
+                // FreeBSD can send its cached ctime along with another change.
+                // Without writeback caching the daemon owns ctime, and writing
+                // the cached value back would undo the update.
+                raw.set_ctime(now);
             }
             if flags.is_some() {
                 raw.set_ctime(now);
