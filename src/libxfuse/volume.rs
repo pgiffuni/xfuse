@@ -606,13 +606,26 @@ impl State {
         self.refresh_inode(fuse_ino);
     }
 
-    /// Free an inode that has just lost its last name, unless the kernel still
-    /// references it, in which case `forget` will do so.
+    /// Free an inode that has just lost its last name, or remember to do so at
+    /// the last `release` if it is still open.
+    ///
+    /// This deliberately does not wait for `forget`: lookup counts differ
+    /// between kernels, and an inode that is never forgotten would never be
+    /// freed.  The cached copy stays for the kernel's remaining references.
     fn drop_unnamed(&mut self, ino: u64) {
-        if self.open_files.contains_key(&ino) {
-            self.unlinked.insert(ino);
-            self.refresh_inode(ino);
-        } else if let Err(e) = self.reclaim(ino) {
+        self.refresh_inode(ino);
+        self.unlinked.insert(ino);
+        self.reclaim_if_closed(ino);
+    }
+
+    fn reclaim_if_closed(&mut self, ino: u64) {
+        if self.handles.values().any(|h| h.ino == ino) || !self.unlinked.remove(&ino) {
+            return;
+        }
+        if let Some(oi) = self.open_files.get_mut(&ino) {
+            oi.staged_writes.clear();
+        }
+        if let Err(e) = self.reclaim(ino) {
             warn!("inode {ino}: freeing it failed: {e}");
         }
     }
@@ -1778,11 +1791,7 @@ impl Filesystem for Volume {
                 oi.count -= nlookup;
                 if oi.count == 0 {
                     s.open_files.remove(&u64::from(ino));
-                    if s.unlinked.remove(&u64::from(ino)) {
-                        if let Err(e) = s.reclaim(u64::from(ino)) {
-                            warn!("inode {ino}: freeing it failed: {e}");
-                        }
-                    }
+                    s.reclaim_if_closed(u64::from(ino));
                 } else {
                     tracing::debug!("Partial forget for ino {}", ino);
                 }
@@ -2243,6 +2252,9 @@ impl Filesystem for Volume {
             }
         };
         let _child_ino = s.make_fuse_ino(child_xfs_ino);
+        if let Err(e) = s.flush_inode(_child_ino) {
+            return reply.error(e.to_errno());
+        }
 
         // Read the child inode
         let child_offset = sb.inode_offset(child_xfs_ino);
@@ -2783,6 +2795,17 @@ impl Filesystem for Volume {
             }
         }
 
+        let target = s.open_files.get_mut(&u64::from(newparent)).and_then(|oi| {
+            let dir = oi.dinode.get_dir(s.device.by_ref(), &sb);
+            dir.lookup(s.device.by_ref(), &sb, newname).ok()
+        });
+        if let Some(target) = target {
+            let target = s.make_fuse_ino(target);
+            if let Err(e) = s.flush_inode(target) {
+                return reply.error(e.to_errno());
+            }
+        }
+
         let mut tx = s.begin();
 
         // Read source parent directory
@@ -3254,6 +3277,7 @@ impl Filesystem for Volume {
             return;
         }
         s.invalidate_dir_cache(u64::from(newparent));
+        #[cfg(not(target_os = "freebsd"))]
         s.open_inode(u64::from(ino));
         s.refresh_inode(u64::from(ino));
 
@@ -3954,6 +3978,7 @@ impl Filesystem for Volume {
             warn!("inode {}: release flush failed: {e}", u64::from(ino));
         }
         s.handles.remove(&u64::from(fh));
+        s.reclaim_if_closed(u64::from(ino));
         // The final close of an open file description is delivered here with
         // its `lock_owner`; drop any BSD `flock` held by that description so a
         // closed handle cannot leave a stale lock behind.  Duplicated
