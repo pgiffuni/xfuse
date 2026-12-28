@@ -1415,12 +1415,9 @@ impl State {
             }
             u64::try_from(oi.dinode.fsize()).map_err(FsError::from)?
         };
-        if new_size == size {
-            return Ok(0);
-        }
         // A file made longer reads as zeroes past its old end and occupies no
         // blocks for the space it does not have: nothing to do but the size.
-        if new_size > size {
+        if new_size >= size {
             let now = std::time::SystemTime::now();
             let mut tx = self.begin();
             let mut raw = RawDinode::from_bytes(tx.read_bytes(inode_offset, inode_size)?)?;
@@ -3652,11 +3649,9 @@ impl Filesystem for Volume {
                 Some(oi) => oi.dinode.fsize() as u64,
                 None => return reply.error(Errno::ENOENT),
             };
-            if wanted != current {
-                if let Err(e) = s.truncate(u64::from(ino), wanted) {
-                    warn!("truncating inode {ino} to {wanted} failed: {e}");
-                    return reply.error(e.to_errno());
-                }
+            if let Err(e) = s.truncate(u64::from(ino), wanted) {
+                warn!("truncating inode {ino} from {current} to {wanted} failed: {e}");
+                return reply.error(e.to_errno());
             }
         }
 
@@ -4298,6 +4293,11 @@ impl Filesystem for Volume {
             }
         };
 
+        // Without KEEP_SIZE, allocating past the end of the file grows it.
+        let end = offset.saturating_add(length);
+        let grow_to = (mode & FALLOC_FL_KEEP_SIZE == 0 && end > oi.dinode.fsize() as u64)
+            .then_some(end);
+
         let dinode = &oi.dinode;
         let format = dinode.di_core.di_format;
         if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) {
@@ -4341,7 +4341,11 @@ impl Filesystem for Volume {
         let end = offset.saturating_add(length);
 
         // Convert byte offsets to file block offsets
-        let startoff = offset.div_ceil(blocksize);
+        let startoff = if grow_to.is_some() {
+            offset / blocksize
+        } else {
+            offset.div_ceil(blocksize)
+        };
         let endoff = end.div_ceil(blocksize);
 
         if punch_hole {
@@ -4521,8 +4525,7 @@ impl Filesystem for Volume {
             return;
         }
 
-        // KEEP_SIZE (with or without ZERO_RANGE): allocate blocks for [offset, end)
-        // without changing file size
+        // Allocate blocks for [offset, end), growing the file unless KEEP_SIZE
         // Read the inode first (before transaction)
         let mut peek = vec![0u8; inode_size];
         if let Err(e) = s.device.device().read_at(&mut peek, inode_offset) {
@@ -4577,15 +4580,25 @@ impl Filesystem for Volume {
                             }
                         };
                         // Convert group-relative block to filesystem block: agno * sb_agblocks + agblock
-                        let ag_base = u64::from(agno) * u64::from(sb.sb_agblocks);
+                        let ag_base = u64::from(agno) << sb.sb_agblklog;
                         let fsblock = ag_base + run.start as u64;
+
+                        // Nothing converts an unwritten extent on write, so blocks
+                        // inside the file must be zeroed, ordinary ones.
+                        if grow_to.is_some() {
+                            let zeroes = vec![0u8; blocksize as usize];
+                            if let Err(e) = tx.write_data(sb.fsb_to_offset(fsblock), &zeroes) {
+                                tx.abort();
+                                return reply.error(e.to_errno());
+                            }
+                        }
 
                         // Create extent record
                         let extent = crate::libxfuse::bmbt_rec::BmbtRec {
                             br_startoff:   fblock,
                             br_startblock: fsblock,
                             br_blockcount: 1,
-                            br_flag:       true, // unwritten (preallocated)
+                            br_flag:       grow_to.is_none(), // unwritten if past the end
                         };
 
                         // Insert into btree
@@ -4643,6 +4656,9 @@ impl Filesystem for Volume {
             raw_inode.set_nextents(bmx.extents().len() as u64);
             raw_inode.set_mtime(std::time::SystemTime::now());
             raw_inode.set_ctime(std::time::SystemTime::now());
+            if let Some(size) = grow_to {
+                raw_inode.set_size(size as i64);
+            }
             raw_inode.finalise();
 
             if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
@@ -4717,21 +4733,30 @@ impl Filesystem for Volume {
                         return;
                     }
                 };
-                let ag_base = u64::from(agno) * u64::from(sb.sb_agblocks);
+                let ag_base = u64::from(agno) << sb.sb_agblklog;
                 let fsblock = ag_base + run.start as u64;
+
+                if grow_to.is_some() {
+                    let zeroes = vec![0u8; blocksize as usize];
+                    if let Err(e) = tx.write_data(sb.fsb_to_offset(fsblock), &zeroes) {
+                        tx.abort();
+                        return reply.error(e.to_errno());
+                    }
+                }
 
                 // Create extent record (try to coalesce with previous if adjacent)
                 let extent = crate::libxfuse::bmbt_rec::BmbtRec {
                     br_startoff:   fblock,
                     br_startblock: fsblock,
                     br_blockcount: 1,
-                    br_flag:       true, // unwritten (preallocated)
+                    br_flag:       grow_to.is_none(), // unwritten if past the end
                 };
 
                 // Simple coalescing: if last extent is adjacent, extend it
                 if let Some(last) = new_extents.last_mut() {
                     if last.br_startoff + last.br_blockcount == extent.br_startoff
                         && last.br_startblock + last.br_blockcount == extent.br_startblock
+                        && last.br_flag == extent.br_flag
                     {
                         last.br_blockcount += 1;
                     } else {
@@ -4780,7 +4805,7 @@ impl Filesystem for Volume {
                                 return;
                             }
                         };
-                        let ag_base = u64::from(agno) * u64::from(sb.sb_agblocks);
+                        let ag_base = u64::from(agno) << sb.sb_agblklog;
                         let fsblock = ag_base + run.start as u64;
                         let offset = sb.fsb_to_offset(fsblock);
                         if let Err(e) = tx.write_bytes(offset, &zero_buf) {
@@ -4799,9 +4824,14 @@ impl Filesystem for Volume {
                 return;
             }
 
+            raw_inode.set_nblocks(new_extents.iter().map(|e| e.br_blockcount).sum());
+
             // Update inode metadata
             raw_inode.set_mtime(std::time::SystemTime::now());
             raw_inode.set_ctime(std::time::SystemTime::now());
+            if let Some(size) = grow_to {
+                raw_inode.set_size(size as i64);
+            }
             raw_inode.finalise();
 
             if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
