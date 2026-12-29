@@ -493,16 +493,34 @@ impl State {
         }
     }
 
+    /// The end of the data staged for `ino` but not yet written to the image.
+    fn staged_end(&self, ino: u64) -> Option<u64> {
+        let oi = self.open_files.get(&ino)?;
+        oi.staged_writes
+            .iter()
+            .map(|(offset, data)| offset + data.len() as u64)
+            .max()
+    }
+
+    /// The attributes to report for a cached inode.  Writes that are still
+    /// staged have already succeeded as far as the caller knows, so they count
+    /// towards the size.
+    fn attr_of(&self, ino: u64) -> Result<fuser::FileAttr, i32> {
+        let oi = self.open_files.get(&ino).ok_or(libc::ENOENT)?;
+        let mut attr = oi.dinode.di_core.stat(ino)?;
+        if let Some(end) = self.staged_end(ino) {
+            attr.size = attr.size.max(end);
+        }
+        Ok(attr)
+    }
+
     /// Answer with the attributes of an inode the kernel has already looked up,
     /// for the paths that have changed one and must say what it now is.
     fn reply_attr_of(&mut self, ino: u64, reply: ReplyAttr) {
         let ttl = self.ttl();
-        match self.open_files.get(&ino) {
-            Some(oi) => match oi.dinode.di_core.stat(ino) {
-                Ok(attr) => reply.attr(&ttl, &attr),
-                Err(e) => reply.error(Errno::from_i32(e)),
-            },
-            None => reply.error(Errno::ENOENT),
+        match self.attr_of(ino) {
+            Ok(attr) => reply.attr(&ttl, &attr),
+            Err(e) => reply.error(Errno::from_i32(e)),
         }
     }
 
@@ -1646,6 +1664,17 @@ impl State {
         if !self.writable {
             return Err(FsError::read_only("write"));
         }
+        // Staged writes are flushed in file order, not in the order they were
+        // made, so they must not overlap.  Flush before accepting one that does.
+        let end = offset.saturating_add(data.len() as u64);
+        let overlaps = self.open_files.get(&ino).is_some_and(|oi| {
+            oi.staged_writes
+                .iter()
+                .any(|(o, d)| offset < o + d.len() as u64 && *o < end)
+        });
+        if overlaps {
+            self.flush_inode(ino)?;
+        }
         let oi = self
             .open_files
             .get_mut(&ino)
@@ -1838,13 +1867,17 @@ impl Filesystem for Volume {
         let dir = parent_oi.dinode.get_dir(s.device.by_ref(), &s.sb);
         match dir.lookup(s.device.by_ref(), &s.sb, name) {
             Ok(ino) => {
+                // ".." can lead to the root, which FUSE knows as inode 1.
+                // Under its own number it would look like a second directory,
+                // and the kernel could not walk up to the mount point.
+                let ino = if ino == s.sb.sb_rootino { 1 } else { ino };
                 let ttl = s.ttl();
-                let oi = s.open_inode(ino);
-                match oi.dinode.di_core.stat(ino) {
+                let generation = s.open_inode(ino).dinode.di_core.di_gen;
+                match s.attr_of(ino) {
                     Ok(attr) => {
                         // We don't need to report the inode generation since this is a read-only
                         // file system.  But we'll do it anyway.
-                        reply.entry(&ttl, &attr, Generation(oi.dinode.di_core.di_gen.into()))
+                        reply.entry(&ttl, &attr, Generation(generation.into()))
                     }
                     Err(err) => reply.error(Errno::from_i32(err)),
                 }
@@ -1870,6 +1903,10 @@ impl Filesystem for Volume {
             return;
         };
 
+        if let Err(e) = s.flush_inode(u64::from(ino)) {
+            reply.error(e.to_errno());
+            return;
+        }
         let oi = &mut s.open_files.get_mut(&u64::from(ino)).unwrap();
         if offset > oi.dinode.fsize() {
             reply.error(Errno::ENXIO);
@@ -1915,16 +1952,10 @@ impl Filesystem for Volume {
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let s = self.state.read().unwrap();
         let ttl = s.ttl();
-        let attr = s
-            .open_files
-            .get(&u64::from(ino))
-            .expect("getattr before lookup")
-            .dinode
-            .di_core
-            .stat(u64::from(ino))
-            .expect("Unknown file type");
-
-        reply.attr(&ttl, &attr)
+        match s.attr_of(u64::from(ino)) {
+            Ok(attr) => reply.attr(&ttl, &attr),
+            Err(e) => reply.error(Errno::from_i32(e)),
+        }
     }
 
     #[allow(clippy::unnecessary_cast)]
@@ -2100,9 +2131,15 @@ impl Filesystem for Volume {
         let mut dev = BlockReader::from_device(s.device.device());
         let oi = s.open_inode(new_ino);
         oi.dinode = Dinode::from_bytes(raw.as_bytes(), &sb, new_xfs_ino);
-        if (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) == (S_IFDIR as u32) {
-            dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
-            let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+        match (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) {
+            t if t == S_IFDIR as u32 => {
+                dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
+                let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+            }
+            t if t == S_IFREG as u32 => {
+                let _ = oi.dinode.get_file();
+            }
+            _ => {}
         }
 
         let attr = oi.dinode.di_core.stat(new_ino).expect("new inode stat");
@@ -2289,9 +2326,15 @@ impl Filesystem for Volume {
         let mut dev = BlockReader::from_device(s.device.device());
         let oi = s.open_inode(new_ino);
         oi.dinode = Dinode::from_bytes(raw.as_bytes(), &sb, new_xfs_ino);
-        if (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) == (S_IFDIR as u32) {
-            dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
-            let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+        match (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) {
+            t if t == S_IFDIR as u32 => {
+                dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
+                let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+            }
+            t if t == S_IFREG as u32 => {
+                let _ = oi.dinode.get_file();
+            }
+            _ => {}
         }
         let attr = oi.dinode.di_core.stat(new_ino).expect("new inode stat");
         reply.entry(&ttl, &attr, Generation(0));
@@ -2620,9 +2663,15 @@ impl Filesystem for Volume {
         let mut dev = BlockReader::from_device(s.device.device());
         let oi = s.open_inode(new_ino);
         oi.dinode = Dinode::from_bytes(raw.as_bytes(), &sb, new_xfs_ino);
-        if (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) == (S_IFDIR as u32) {
-            dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
-            let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+        match (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) {
+            t if t == S_IFDIR as u32 => {
+                dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
+                let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+            }
+            t if t == S_IFREG as u32 => {
+                let _ = oi.dinode.get_file();
+            }
+            _ => {}
         }
         let attr = oi.dinode.di_core.stat(new_ino).expect("new inode stat");
         reply.entry(&ttl, &attr, Generation(0));
@@ -3516,9 +3565,15 @@ impl Filesystem for Volume {
         let mut dev = BlockReader::from_device(s.device.device());
         let oi = s.open_inode(new_ino);
         oi.dinode = Dinode::from_bytes(raw.as_bytes(), &sb, new_xfs_ino);
-        if (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) == (S_IFDIR as u32) {
-            dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
-            let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+        match (oi.dinode.di_core.di_mode as u32) & (S_IFMT as u32) {
+            t if t == S_IFDIR as u32 => {
+                dev.set_bufsize((sb.sb_blocksize << sb.sb_dirblklog) as usize);
+                let _ = oi.dinode.get_dir(dev.by_ref(), &sb);
+            }
+            t if t == S_IFREG as u32 => {
+                let _ = oi.dinode.get_file();
+            }
+            _ => {}
         }
         let attr = oi.dinode.di_core.stat(new_ino).expect("new inode stat");
         reply.entry(&ttl, &attr, Generation(0));
@@ -3675,6 +3730,12 @@ impl Filesystem for Volume {
     ) {
         let s = &mut *self.state.write().unwrap();
         let _ = fh;
+        // Flushing staged data updates the timestamps, so it has to happen
+        // before any that the caller is about to set.
+        if let Err(e) = s.flush_inode(u64::from(ino)) {
+            warn!("inode {ino}: flush before setattr failed: {e}");
+            return reply.error(e.to_errno());
+        }
         // The kernel sends only the fields the caller actually asked to change, so
         // a request that mentions one of them is a request for it.  What this file
         // system cannot do is refused rather than acknowledged and ignored, which
@@ -4130,6 +4191,13 @@ impl Filesystem for Volume {
         } else {
             None
         };
+
+        // FreeBSD reads a block before writing part of it, which can be wholly
+        // past the end of the file.
+        if i64::try_from(offset).map_or(true, |o| o >= oi.dinode.di_core.di_size) {
+            reply.data(&[]);
+            return;
+        }
 
         match oi
             .dinode

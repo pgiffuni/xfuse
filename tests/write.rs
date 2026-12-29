@@ -907,6 +907,30 @@ fn a_write_past_the_end_can_leave_a_gap() {
     });
 }
 
+/// A write that grows a file may be held back by the file system, but the
+/// caller must still see it, in the size as much as in the data.  Later writes
+/// over the same range must win, whatever order they are flushed in.
+#[test]
+fn growing_writes_are_visible_and_keep_their_order() {
+    require_fusefs!();
+    let image = writable_copy(&GOLDENV4, "staged");
+    let mut expected = vec![b'a'; 2000];
+    expected[..8].fill(b'c');
+    expected[700..800].fill(b'b');
+    with_rw_mount_at(&image, "staged", |mnt| {
+        let mut f = open_rw(&mnt.join("files/hello.txt"));
+        f.set_len(0).unwrap();
+        for (offset, byte, len) in [(4, b'x', 4), (0, b'a', 2000), (700, b'b', 100), (0, b'c', 8)] {
+            f.seek(SeekFrom::Start(offset)).unwrap();
+            f.write_all(&vec![byte; len]).unwrap();
+        }
+        assert_eq!(f.metadata().unwrap().len(), 2000);
+    });
+    with_ro_mount(&image, "staged-ro", |mnt| {
+        assert_eq!(read_file(&mnt.join("files/hello.txt")), expected);
+    });
+}
+
 /// The file system has to agree that the image is still a file system.
 #[test]
 fn a_grown_file_leaves_the_image_consistent() {
