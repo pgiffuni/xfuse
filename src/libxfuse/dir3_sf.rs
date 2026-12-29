@@ -527,11 +527,6 @@ impl ShortformDirectory {
                 ),
             ));
         }
-        if self.entries.len() >= usize::from(u8::MAX) {
-            return Err(FsError::fork_full(
-                "a shortform header's entry count is one byte",
-            ));
-        }
         let offset = match self.entries.last() {
             Some(last) => {
                 // The step between entries is the last entry's block-format size

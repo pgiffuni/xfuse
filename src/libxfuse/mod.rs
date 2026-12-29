@@ -64,6 +64,7 @@ mod dir3;
 mod dir3_block;
 mod dir3_lf;
 mod dir3_sf;
+mod dir_store;
 #[allow(dead_code)]
 mod error;
 #[allow(dead_code)]

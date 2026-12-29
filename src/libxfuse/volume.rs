@@ -101,6 +101,7 @@ use super::{
         XFS_DIR3_FT_UNKNOWN,
     },
     dir3_sf::{ShortformDirectory, SF_OFFSET_STEP},
+    dir_store,
     error::{no_entry, FsError, FsResult},
     inode::RawDinode,
     sb::Sb,
@@ -232,6 +233,23 @@ pub struct Volume {
     state:      RwLock<State>,
     no_open:    AtomicBool,
     no_opendir: AtomicBool,
+}
+
+/// Free the blocks named by the extent list in an inode's data fork.
+fn free_core_extents(tx: &mut Transaction<'_>, sb: &Sb, raw: &RawDinode) -> FsResult<()> {
+    for rec in raw.core_extents().into_iter().flatten() {
+        if rec.br_blockcount == 0 {
+            continue;
+        }
+        let mask = (1u64 << sb.sb_agblklog) - 1;
+        let run = crate::libxfuse::alloc::free_space::FreeRun {
+            start: (rec.br_startblock & mask) as u32,
+            len:   rec.br_blockcount as u32,
+        };
+        let agno = (rec.br_startblock >> sb.sb_agblklog) as u32;
+        crate::libxfuse::alloc::allocator::free_in_group(tx, sb, agno, run)?;
+    }
+    Ok(())
 }
 
 impl Volume {
@@ -675,25 +693,7 @@ impl State {
         let mut tx = self.begin();
         let bytes = tx.read_bytes(at, sb.inode_size())?;
         let mut raw = RawDinode::from_bytes(bytes)?;
-        let format = raw.format();
-        if format == XfsDinodeFmt::Extents as u8 || format == XfsDinodeFmt::Btree as u8 {
-            for rec in raw.core_extents().into_iter().flatten() {
-                if rec.br_blockcount == 0 {
-                    continue;
-                }
-                let mask = (1u64 << sb.sb_agblklog) - 1;
-                let run = crate::libxfuse::alloc::free_space::FreeRun {
-                    start: (rec.br_startblock & mask) as u32,
-                    len:   rec.br_blockcount as u32,
-                };
-                crate::libxfuse::alloc::allocator::free_in_group(
-                    &mut tx,
-                    &sb,
-                    (rec.br_startblock >> sb.sb_agblklog) as u32,
-                    run,
-                )?;
-            }
-        }
+        free_core_extents(&mut tx, &sb, &raw)?;
         crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, xfs_ino)?;
         raw.set_format(0);
         raw.set_size(0);
@@ -723,13 +723,12 @@ impl State {
             }
             let at = sb.inode_offset(cur);
             let mut tx = self.begin();
-            let raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?);
+            let parent = tx
+                .read_bytes(at, sb.inode_size())
+                .and_then(RawDinode::from_bytes)
+                .and_then(|raw| dir_store::load(&mut tx, &sb, &raw));
             tx.abort();
-            let raw = raw?;
-            if raw.format() != XfsDinodeFmt::Local as u8 {
-                return Err(FsError::unsupported("walking up a non-shortform directory".to_string()));
-            }
-            cur = ShortformDirectory::decode(&raw.data_bytes(), sb.has_ftype())?.parent;
+            cur = parent?.parent;
         }
         Err(FsError::corrupt("directory parents form a loop"))
     }
@@ -1413,53 +1412,21 @@ impl State {
         use crate::libxfuse::dir3_sf::ShortformDirectory;
         let sb = self.sb;
         let inode_offset = sb.inode_offset(self.xfs_ino(parent_ino));
+        let owner = self.xfs_ino(parent_ino);
         let mut tx = self.begin();
         let bytes = tx.read_bytes(inode_offset, sb.inode_size())?;
         let mut raw = RawDinode::from_bytes(bytes)?;
-        if raw.format() != 1 {
-            return Err(FsError::unsupported(format!(
-                "adding an entry to a directory whose data fork is in format {}",
-                raw.format()
-            )));
-        }
-        let fork = raw.data_bytes();
-        let mut dir = ShortformDirectory::decode(&fork, sb.ftype())?;
-        if dir.entries.is_empty() {
-            return Err(FsError::unsupported(
-                "adding the first entry to an empty shortform directory: the offset it takes is \
-                 not derivable and has not been measured",
-            ));
-        }
-
-        // Try to add the entry
-        let first_offset = if dir.entries.is_empty() {
-            ShortformDirectory::first_entry_offset(&sb)
-        } else {
-            dir.entries.last().unwrap().offset + SF_OFFSET_STEP
-        };
-        let mut test_dir = dir.clone();
-        test_dir.add(name, ftype, child_ino, first_offset)?;
-
-        // Check if we need to transition to block directory
-        if test_dir.needs_transition(&sb, &raw) {
-            // For now, return ENOSYS since full implementation needs block allocation
-            // which requires transaction context
-            Err(FsError::unsupported(
-                "shortform to block directory transition not yet implemented",
-            ))
-        } else {
-            // Just add the entry normally
-            dir.add(name, ftype, child_ino, first_offset)?;
-            let now = std::time::SystemTime::now();
-            raw.set_data_bytes(&dir.serialize())?;
-            raw.set_mtime(now);
-            raw.set_ctime(now);
-            raw.finalise();
-            tx.write_bytes(inode_offset, raw.as_bytes())?;
-            tx.commit()?;
-            self.device.invalidate();
-            Ok(())
-        }
+        let mut dir = dir_store::load(&mut tx, &sb, &raw)?;
+        let first_offset = ShortformDirectory::first_entry_offset(&sb);
+        dir.add(name, ftype, child_ino, first_offset)?;
+        let now = std::time::SystemTime::now();
+        raw.set_mtime(now);
+        raw.set_ctime(now);
+        dir_store::store(&mut tx, &sb, &mut raw, owner, &dir)?;
+        tx.write_bytes(inode_offset, raw.as_bytes())?;
+        tx.commit()?;
+        self.device.invalidate();
+        Ok(())
     }
 
     /// Remove one entry from a **shortform** directory.
@@ -1471,23 +1438,16 @@ impl State {
     /// first removal.
     #[allow(dead_code)] // Used as soon as create() and unlink() exist; only reachable then.
     fn remove_dirent(&mut self, parent_ino: u64, name: &[u8]) -> FsResult<()> {
-        use crate::libxfuse::dir3_sf::ShortformDirectory;
         let sb = self.sb;
         let inode_offset = sb.inode_offset(self.xfs_ino(parent_ino));
+        let owner = self.xfs_ino(parent_ino);
         let mut tx = self.begin();
         let bytes = tx.read_bytes(inode_offset, sb.inode_size())?;
         let mut raw = RawDinode::from_bytes(bytes)?;
-        if raw.format() != 1 {
-            return Err(FsError::unsupported(format!(
-                "removing an entry from a directory whose data fork is in format {}",
-                raw.format()
-            )));
-        }
-        let fork = raw.data_bytes();
-        let mut dir = ShortformDirectory::decode(&fork, sb.ftype())?;
+        let mut dir = dir_store::load(&mut tx, &sb, &raw)?;
         dir.remove(name)?;
         let now = std::time::SystemTime::now();
-        raw.set_data_bytes(&dir.serialize())?;
+        dir_store::store(&mut tx, &sb, &mut raw, owner, &dir)?;
         raw.set_mtime(now);
         raw.set_ctime(now);
         raw.finalise();
@@ -2017,7 +1977,6 @@ impl Filesystem for Volume {
         //
         // Extract superblock values needed during the transaction.
         let sb = s.sb;
-        let has_ftype = sb.has_ftype();
         let parent_ino = s.xfs_ino(u64::from(parent));
 
         // 1. Allocate an inode number (within existing chunk if possible)
@@ -2091,13 +2050,8 @@ impl Filesystem for Volume {
         };
 
         // Parent must be a shortform directory
-        if parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
-        let mut dir = match ShortformDirectory::decode(&parent_raw.data_bytes(), has_ftype) {
+        let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -2120,7 +2074,7 @@ impl Filesystem for Volume {
         // Update parent timestamps and size
         parent_raw.set_mtime(now);
         parent_raw.set_ctime(now);
-        if let Err(e) = parent_raw.set_data_bytes(dir.serialize().as_slice()) {
+        if let Err(e) = dir_store::store(&mut tx, &sb, &mut parent_raw, parent_ino, &dir) {
             tx.abort();
             reply.error(e.to_errno());
             return;
@@ -2217,7 +2171,6 @@ impl Filesystem for Volume {
         }
 
         let sb = s.sb;
-        let has_ftype = sb.has_ftype();
         let parent_ino = s.xfs_ino(u64::from(parent));
 
         let agno = s.alloc_group_for_new_inode(parent_ino);
@@ -2283,11 +2236,6 @@ impl Filesystem for Volume {
             }
         };
 
-        if parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
         let dir_type = match file_type {
             x if x == libc::S_IFBLK as u32 => XFS_DIR3_FT_BLKDEV,
@@ -2297,7 +2245,7 @@ impl Filesystem for Volume {
             _ => XFS_DIR3_FT_UNKNOWN,
         };
 
-        let mut dir = match ShortformDirectory::decode(&parent_raw.data_bytes(), has_ftype) {
+        let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -2318,7 +2266,7 @@ impl Filesystem for Volume {
         }
 
         parent_raw.set_ctime(now);
-        if let Err(e) = parent_raw.set_data_bytes(dir.serialize().as_slice()) {
+        if let Err(e) = dir_store::store(&mut tx, &sb, &mut parent_raw, parent_ino, &dir) {
             tx.abort();
             reply.error(e.to_errno());
             return;
@@ -2448,8 +2396,7 @@ impl Filesystem for Volume {
                     return;
                 }
             };
-            let fork = raw.data_bytes();
-            let mut dir = match ShortformDirectory::decode(&fork, sb.ftype()) {
+            let mut dir = match dir_store::load(&mut tx, &sb, &raw) {
                 Ok(d) => d,
                 Err(e) => {
                     tx.abort();
@@ -2463,7 +2410,7 @@ impl Filesystem for Volume {
                 return;
             }
             let now = std::time::SystemTime::now();
-            if let Err(e) = raw.set_data_bytes(&dir.serialize()) {
+            if let Err(e) = dir_store::store(&mut tx, &sb, &mut raw, parent_ino, &dir) {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -2624,13 +2571,8 @@ impl Filesystem for Volume {
             }
         };
 
-        if parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
-        let mut parent_dir = match ShortformDirectory::decode(&parent_raw.data_bytes(), has_ftype) {
+        let mut parent_dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -2655,7 +2597,7 @@ impl Filesystem for Volume {
         parent_raw.set_ctime(now);
         let parent_nlink = parent_raw.nlink() + 1;
         parent_raw.set_nlink(parent_nlink);
-        if let Err(e) = parent_raw.set_data_bytes(parent_dir.serialize().as_slice()) {
+        if let Err(e) = dir_store::store(&mut tx, &sb, &mut parent_raw, parent_ino, &parent_dir) {
             tx.abort();
             reply.error(e.to_errno());
             return;
@@ -2758,24 +2700,22 @@ impl Filesystem for Volume {
             return;
         }
 
+        let mut tx = s.begin();
+
         // Check directory is empty (only . and .. entries)
-        if child_raw.format() != XfsDinodeFmt::Local as u8 {
-            reply.error(Errno::ENOTEMPTY);
-            return;
-        }
-        let child_dir = match ShortformDirectory::decode(&child_raw.data_bytes(), sb.ftype()) {
-            Ok(d) => d,
+        match dir_store::load(&mut tx, &sb, &child_raw) {
+            Ok(d) if d.entries.is_empty() => (),
+            Ok(_) => {
+                tx.abort();
+                reply.error(Errno::ENOTEMPTY);
+                return;
+            }
             Err(e) => {
+                tx.abort();
                 reply.error(e.to_errno());
                 return;
             }
-        };
-        if !child_dir.entries.is_empty() {
-            reply.error(Errno::ENOTEMPTY);
-            return;
         }
-
-        let mut tx = s.begin();
 
         // 1. Remove directory entry from parent
         {
@@ -2796,8 +2736,7 @@ impl Filesystem for Volume {
                     return;
                 }
             };
-            let fork = raw.data_bytes();
-            let mut dir = match ShortformDirectory::decode(&fork, sb.ftype()) {
+            let mut dir = match dir_store::load(&mut tx, &sb, &raw) {
                 Ok(d) => d,
                 Err(e) => {
                     tx.abort();
@@ -2811,7 +2750,7 @@ impl Filesystem for Volume {
                 return;
             }
             let now = std::time::SystemTime::now();
-            if let Err(e) = raw.set_data_bytes(&dir.serialize()) {
+            if let Err(e) = dir_store::store(&mut tx, &sb, &mut raw, parent_ino, &dir) {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -2831,6 +2770,11 @@ impl Filesystem for Volume {
 
         // 2. Free the directory's data blocks (none for shortform)
         // 3. Free the inode in the inobt and update AGI/SB counts
+        if let Err(e) = free_core_extents(&mut tx, &sb, &child_raw) {
+            tx.abort();
+            reply.error(e.to_errno());
+            return;
+        }
         if let Err(e) = crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, child_xfs_ino) {
             tx.abort();
             reply.error(e.to_errno());
@@ -2914,7 +2858,6 @@ impl Filesystem for Volume {
         }
 
         let sb = s.sb;
-        let has_ftype = sb.has_ftype();
 
         // Extract inode numbers before starting transaction to avoid borrow conflicts
         let src_parent_ino = s.xfs_ino(u64::from(parent));
@@ -2971,13 +2914,8 @@ impl Filesystem for Volume {
             }
         };
 
-        if src_parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
-        let mut src_dir = match ShortformDirectory::decode(&src_parent_raw.data_bytes(), has_ftype)
+        let mut src_dir = match dir_store::load(&mut tx, &sb, &src_parent_raw)
         {
             Ok(d) => d,
             Err(e) => {
@@ -3017,17 +2955,12 @@ impl Filesystem for Volume {
             }
         };
 
-        if dst_parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
         let same_parent = src_parent_offset == dst_parent_offset;
         let mut dst_dir = if same_parent {
             std::mem::take(&mut src_dir)
         } else {
-            match ShortformDirectory::decode(&dst_parent_raw.data_bytes(), has_ftype) {
+            match dir_store::load(&mut tx, &sb, &dst_parent_raw) {
                 Ok(d) => d,
                 Err(e) => {
                     tx.abort();
@@ -3076,10 +3009,9 @@ impl Filesystem for Volume {
                 (true, false) => Some(Errno::ENOTDIR),
                 (false, true) => Some(Errno::EISDIR),
                 (true, true) => {
-                    let empty = raw.format() == XfsDinodeFmt::Local as u8 &&
-                        ShortformDirectory::decode(&raw.data_bytes(), has_ftype)
-                            .map(|d| d.entries.is_empty())
-                            .unwrap_or(false);
+                    let empty = dir_store::load(&mut tx, &sb, &raw)
+                        .map(|d| d.entries.is_empty())
+                        .unwrap_or(false);
                     (!empty).then_some(Errno::ENOTEMPTY)
                 }
                 (false, false) => None,
@@ -3140,12 +3072,10 @@ impl Filesystem for Volume {
         // The moved inode changes, and a moved directory gets a new "..".
         moved_raw.set_ctime(now);
         if moving_dir && !same_parent {
-            let fixed = ShortformDirectory::decode(&moved_raw.data_bytes(), has_ftype).and_then(
-                |mut d| {
-                    d.parent = dst_parent_ino;
-                    moved_raw.set_data_bytes(&d.serialize())
-                },
-            );
+            let fixed = dir_store::load(&mut tx, &sb, &moved_raw).and_then(|mut d| {
+                d.parent = dst_parent_ino;
+                dir_store::store(&mut tx, &sb, &mut moved_raw, entry.inumber, &d)
+            });
             if let Err(e) = fixed {
                 tx.abort();
                 return reply.error(e.to_errno());
@@ -3174,7 +3104,7 @@ impl Filesystem for Volume {
             // 5. Update the single parent directory (remove old name, add new name)
             src_parent_raw.set_mtime(now);
             src_parent_raw.set_ctime(now);
-            if let Err(e) = src_parent_raw.set_data_bytes(dst_dir.serialize().as_slice()) {
+            if let Err(e) = dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &dst_dir) {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -3188,7 +3118,7 @@ impl Filesystem for Volume {
             // 5. Update source parent
             src_parent_raw.set_mtime(now);
             src_parent_raw.set_ctime(now);
-            if let Err(e) = src_parent_raw.set_data_bytes(src_dir.serialize().as_slice()) {
+            if let Err(e) = dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &src_dir) {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -3202,7 +3132,7 @@ impl Filesystem for Volume {
             // 6. Update destination parent
             dst_parent_raw.set_mtime(now);
             dst_parent_raw.set_ctime(now);
-            if let Err(e) = dst_parent_raw.set_data_bytes(dst_dir.serialize().as_slice()) {
+            if let Err(e) = dir_store::store(&mut tx, &sb, &mut dst_parent_raw, dst_parent_ino, &dst_dir) {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -3263,7 +3193,6 @@ impl Filesystem for Volume {
         }
 
         let sb = s.sb;
-        let has_ftype = sb.has_ftype();
         let target_xfs_ino = s.xfs_ino(u64::from(ino));
         let newparent_xfs_ino = s.xfs_ino(u64::from(newparent));
 
@@ -3317,13 +3246,8 @@ impl Filesystem for Volume {
             }
         };
 
-        if parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
-        let mut dir = match ShortformDirectory::decode(&parent_raw.data_bytes(), has_ftype) {
+        let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -3403,7 +3327,7 @@ impl Filesystem for Volume {
         // 5. Update parent directory
         parent_raw.set_mtime(now);
         parent_raw.set_ctime(now);
-        if let Err(e) = parent_raw.set_data_bytes(dir.serialize().as_slice()) {
+        if let Err(e) = dir_store::store(&mut tx, &sb, &mut parent_raw, newparent_xfs_ino, &dir) {
             tx.abort();
             reply.error(e.to_errno());
             return;
@@ -3470,7 +3394,6 @@ impl Filesystem for Volume {
         }
 
         let sb = s.sb;
-        let has_ftype = sb.has_ftype();
         let parent_ino = s.xfs_ino(u64::from(parent));
 
         // 1. Allocate an inode for the symlink
@@ -3546,13 +3469,8 @@ impl Filesystem for Volume {
             }
         };
 
-        if parent_raw.format() != XfsDinodeFmt::Local as u8 {
-            tx.abort();
-            reply.error(Errno::ENOSYS);
-            return;
-        }
 
-        let mut dir = match ShortformDirectory::decode(&parent_raw.data_bytes(), has_ftype) {
+        let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -3575,7 +3493,7 @@ impl Filesystem for Volume {
         // Update parent timestamps and size
         parent_raw.set_mtime(now);
         parent_raw.set_ctime(now);
-        if let Err(e) = parent_raw.set_data_bytes(dir.serialize().as_slice()) {
+        if let Err(e) = dir_store::store(&mut tx, &sb, &mut parent_raw, parent_ino, &dir) {
             tx.abort();
             reply.error(e.to_errno());
             return;

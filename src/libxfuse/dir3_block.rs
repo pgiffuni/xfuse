@@ -494,25 +494,21 @@ impl Dir3 for Dir2Block {
         sb: &Sb,
         offset: i64,
     ) -> Result<(XfsIno, i64, Option<FileType>, OsString), c_int> {
-        let mut offset: usize = offset.try_into().unwrap();
-        assert!(offset < self.raw.len());
-        let mut next = offset == 0;
+        // Resume at the first entry past the cookie.  The entry the cookie named
+        // may be gone, its space merged into a free region around it, so the
+        // block is walked from the start rather than entered at that offset.
+        let after: usize = offset.try_into().map_err(|_| ENOENT)?;
+        let mut at = self.data_offset;
 
-        if offset == 0 {
-            offset += self.data_offset;
-        }
-
-        while offset < self.raw.len() {
-            let freetag: u16 = decode(&self.raw[offset..]).unwrap().0;
+        while at < self.raw.len() {
+            let freetag: u16 = decode(&self.raw[at..]).unwrap().0;
             if freetag == 0xffff {
-                let (_, length) = decode::<Dir2DataUnused>(&self.raw[offset..]).unwrap();
-                offset += length;
-            } else if !next {
-                let length = Dir2DataEntry::get_length(sb, &self.raw[offset..]);
-                offset += length as usize;
-                next = true;
+                let (_, length) = decode::<Dir2DataUnused>(&self.raw[at..]).unwrap();
+                at += length;
+            } else if at <= after {
+                at += Dir2DataEntry::get_length(sb, &self.raw[at..]) as usize;
             } else {
-                let (entry, _l) = decode::<Dir2DataEntry>(&self.raw[offset..]).unwrap();
+                let (entry, _l) = decode::<Dir2DataEntry>(&self.raw[at..]).unwrap();
                 let kind = match entry.ftype {
                     Some(ftype) => Some(get_file_type(FileKind::Type(ftype))?),
                     None => None,
