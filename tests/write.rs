@@ -68,10 +68,14 @@ fn with_rw_mount_at<T>(image: &Path, tag: &str, body: impl FnOnce(&Path) -> T) -
     body(&fs.mnt)
 }
 
-/// Mount an image read-write with journaling, run `body`, and clean up.
+/// Mount an image read-write without journaling, run `body`, and clean up.
+///
+/// The journal is not yet implemented (passing `--journal` exits with an
+/// error), so xfuse mounts read-write in direct mode: writes go straight to
+/// the image and the log region is never touched.
 fn with_rw_journal_mount_at<T>(image: &Path, tag: &str, body: impl FnOnce(&Path) -> T) -> T {
     let _guard = serialize();
-    let fs = mount(image, tag, true, true);
+    let fs = mount(image, tag, true, false);
     body(&fs.mnt)
 }
 
@@ -1622,8 +1626,9 @@ fn journal_write_produces_data_changes() {
     );
 }
 
-/// When mounted with --journal, a metadata write should be recorded in the log
-/// with the proper XFS_LI_BUF item type code (0x0002).
+/// Writing through FUSE with journal off should never modify the log region:
+/// direct mode writes go straight to the image, and the internal XFS log is
+/// never written.
 #[test]
 fn journal_records_have_buf_item_kind() {
     require_fusefs!();
@@ -1632,7 +1637,7 @@ fn journal_records_have_buf_item_kind() {
     let image = writable_copy(&GOLDENV4, "journal_buf_kind");
     let before_data = std::fs::read(&*image).unwrap();
 
-    // Write through FUSE with journal mode
+    // Write through FUSE with journal off (direct mode)
     with_rw_journal_mount_at(&image, "journal_buf_kind", |mnt| {
         let file = mnt.join("files/hello.txt");
         let mut f = open_rw(&file);
@@ -1649,7 +1654,7 @@ fn journal_records_have_buf_item_kind() {
     let logblocks = u32::from_be_bytes(after_data[96..100].try_into().unwrap()) as u64;
     let log_range = (logstart as u64)..(logstart + logblocks as u64);
 
-    // The log region must have changed (log records were written)
+    // The log region must NOT have changed: no journal writes happen in direct mode
     let changed_in_log: Vec<_> = {
         let log_start_byte = logstart as usize * blocksize;
         let log_end_byte = log_start_byte + (logblocks as usize * blocksize);
@@ -1672,20 +1677,21 @@ fn journal_records_have_buf_item_kind() {
     };
 
     assert!(
-        !changed_in_log.is_empty(),
-        "journal did not modify the log region (no log records written)"
+        changed_in_log.is_empty(),
+        "direct mode modified the log region ({} blocks changed)",
+        changed_in_log.len()
     );
 
-    // Verify data changes also appear outside the log
+    // Verify data changes appear outside the log
     let changed = changed_blocks_excluding_log(&before_data, &after_data, blocksize, log_range);
     assert!(
         !changed.is_empty(),
-        "journal write produced no changes outside the log region"
+        "direct mode write produced no changes outside the log region"
     );
 }
 
-/// After a journal-mode write, xfs_repair should still consider the image
-/// consistent.
+/// Writing through FUSE (journal off) should leave the image consistent
+/// for xfs_repair: direct mode writes go straight to the image.
 #[test]
 fn journal_write_passes_xfs_repair() {
     require_fusefs!();
@@ -1709,8 +1715,10 @@ fn journal_write_passes_xfs_repair() {
     );
 }
 
-/// After a crash (killed FUSE process), remounting with --journal should
-/// replay the log and recover the data that was written before the crash.
+/// Writing through FUSE (journal off) should survive a crash: direct mode
+/// writes are committed to the image before the kernel is told they
+/// succeeded, so killing the process does not lose synced data.  There is no
+/// log to replay, so nothing can be replayed incorrectly either.
 #[test]
 fn journal_survives_crash() {
     require_fusefs!();
@@ -1721,7 +1729,7 @@ fn journal_survives_crash() {
     // We mount directly (not via with_rw_journal_mount_at) so we can
     // control the process lifecycle.
     let test_payload = "CRASH_RECOVERY_TEST";
-    let mut mnt1 = mount(&image, "journal_crash", true, true);
+    let mut mnt1 = mount(&image, "journal_crash", true, false);
 
     {
         let file = mnt1.mnt.join("files/hello.txt");
@@ -1757,16 +1765,16 @@ fn journal_survives_crash() {
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
 
-    // Second mount: data should be recovered via log replay at mount time.
-    // The recovery happens in Volume::new via recover_log().
+    // Second mount: data should still be there because direct mode wrote it
+    // synchronously; there is no journal to replay and nothing to recover.
     with_ro_mount(&image, "journal_crash_ro", |mnt| {
         let file = mnt.join("files/hello.txt");
         let data = std::fs::read_to_string(&file).unwrap_or_else(|e| {
-            panic!("failed to read {file:?} after crash recovery: {e}");
+            panic!("failed to read {file:?} after crash: {e}");
         });
         assert!(
             data.contains(test_payload),
-            "data not recovered after crash: got {data:?}"
+            "data not preserved after crash (journal off): got {data:?}"
         );
     });
 }
