@@ -366,7 +366,7 @@ impl<'a> Transaction<'a> {
         if self.mode.is_journal() {
             self.commit_journal()?;
         } else {
-            self.cache.commit(self.device)?;
+            self.cache.commit(self.device, self.sb)?;
         }
         self.apply_deferred_frees()
     }
@@ -429,7 +429,7 @@ impl<'a> Transaction<'a> {
         let lsn = writer.flush(tid)?;
 
         // Now write the dirty blocks to their final locations
-        self.cache.commit(self.device)?;
+        self.cache.commit(self.device, self.sb)?;
 
         // After data is on the device, reclaim log space by
         // advancing the log tail to this transaction's commit point
@@ -468,7 +468,7 @@ impl<'a> Transaction<'a> {
         }
         // Commit the free space tree changes to the data device
         if !frees.is_empty() {
-            self.cache.commit(self.device)?;
+            self.cache.commit(self.device, self.sb)?;
             self.deferred_frees.clear();
         }
         Ok(())
@@ -797,6 +797,9 @@ mod t {
     #[test]
     fn journal_commit_writes_to_device() {
         let mut h = harness(true);
+        // Give the fixture superblock a log region so the journal has somewhere
+        // to write; otherwise there is no log and the commit is refused.
+        h.sb.sb_logblocks = 4;
         let mut tx = Transaction::begin(&h.dev, None, &mut h.cache, &h.sb, CommitMode::Journal);
         tx.write_bytes(0, b"journal").unwrap();
         tx.commit().unwrap();

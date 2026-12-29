@@ -628,6 +628,22 @@ impl Sb {
             .intersects(SbFeaturesIncompat::from_bits_truncate(feature))
     }
 
+    /// The raw read-only-compat feature word.
+    ///
+    /// Used to detect feature bits xfuse does not understand, which must
+    /// refuse a read-write mount.
+    pub const fn features_ro_compat(&self) -> u32 {
+        self.sb_features_ro_compat
+    }
+
+    /// The raw incompatible feature word.
+    ///
+    /// Used to detect feature bits xfuse does not understand, which must
+    /// refuse a read-write mount.
+    pub const fn features_incompat_bits(&self) -> u32 {
+        self.sb_features_incompat.bits()
+    }
+
     /// Does the superblock itself say that this file system is read-only?
     ///
     /// The file system sets this flag when it was unmounted cleanly or was
@@ -822,22 +838,15 @@ impl Sb {
 
     /// The log's first block, and how many blocks it spans.
     ///
-    /// This **does** locate the log, and two wrong conclusions have already been
-    /// recorded here.  What settled it: on an image that has been written, the log's
-    /// magic appears at fsblock 524296 and `sb_logstart` reads 524295.  The one block
-    /// of difference is the region starting a block before its first record header,
-    /// which is what a log does.
+    /// `sb_logstart` is stored group-relative as
+    /// `(agno << sb_agblklog) | agblock`, not as a linear file system block
+    /// number.  [`Self::log_start_bytes`] converts it to a byte offset via
+    /// [`Self::fsb_to_offset`].
     ///
-    /// The misleading counter-example was a *pristine* image, where all 65536 blocks
-    /// of the region are **entirely zero** -- these golden images have never been
-    /// written, so their logs have never been used.  Searching such an image for the
-    /// magic finds nothing in the log and finds several thousand unrelated blocks
-    /// elsewhere, which reads exactly like "the magic is not the log" and is not.
-    ///
-    /// So: the magic marks a log **record**, the log's extent comes from here, and a
-    /// magic search is the way to check this range rather than to find it.
-    /// Used by the log module's tests and by fixture tooling; nothing in the daemon
-    /// The first filesystem block of the log, as a block number.
+    /// On an image that has been written, the log's magic appears at the first
+    /// log record's block; on a pristine image the whole region is zero and a
+    /// magic search finds nothing there, which is fine -- the region comes from
+    /// these fields, not from a search.
     pub fn log_start_block(&self) -> u64 {
         self.sb_logstart
     }
@@ -854,8 +863,15 @@ impl Sb {
     }
 
     /// The byte offset where the log region begins in the image.
+    ///
+    /// `sb_logstart` is stored group-relative as `(agno << sb_agblklog) |
+    /// agblock`, not as a linear file system block number, so it must go
+    /// through [`Self::fsb_to_offset`] before it names a byte in the image.
+    /// Multiplying it straight by `sb_blocksize` lands in the wrong group
+    /// whenever the group length is not a power of two or the log is not in
+    /// group 0.
     pub fn log_start_bytes(&self) -> u64 {
-        self.log_start_block() * u64::from(self.sb_blocksize)
+        self.fsb_to_offset(self.log_start_block())
     }
 
     /// The byte offset where the log region ends in the image.

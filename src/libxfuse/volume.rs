@@ -104,6 +104,7 @@ use super::{
     error::{no_entry, FsError, FsResult},
     inode::RawDinode,
     sb::Sb,
+    log::{XlogRecHeader, XLOG_HEADER_MAGIC_NUM},
     transaction::{CommitMode, Transaction, TransactionContext},
 };
 use crate::libxfuse::{
@@ -121,7 +122,6 @@ use crate::libxfuse::{
         BMBT_NULL_PTR,
     },
     delayed_alloc::{DelayedAlloc, GlobalReservation},
-    log::{LogRecovery, LogReplayer},
 };
 
 /// We must store the Superblock in a global variable.  This is unfortunate, and limits us to only
@@ -309,13 +309,13 @@ impl Volume {
             });
         }
 
-        // If mounting read-write with journaling, replay the log first
+        // A read-write mount must never replay a log whose record format xfuse
+        // does not understand.  The current log writer does not emit real XFS
+        // records, so replaying would apply garbage to the image.  Refuse to
+        // mount read-write while the log holds unapplied records (a log left
+        // dirty by Linux or by an earlier, unsafe xfuse mount).
         if writable {
-            Self::recover_log_with_device(
-                Arc::clone(&block_device),
-                log_device.as_ref().map(Arc::clone),
-                &superblock,
-            )?;
+            Self::refuse_dirty_log(Arc::clone(&block_device), &superblock)?;
         }
 
         let mut root_inode = Dinode::from(device.by_ref(), &superblock, superblock.sb_rootino);
@@ -342,7 +342,12 @@ impl Volume {
         );
 
         let mode = if journal {
-            CommitMode::Journal
+            if superblock.version() == 5 {
+                CommitMode::Journal
+            } else {
+                eprintln!("warning: journaling requested but this is a version {} file system; running without the journal", superblock.version());
+                CommitMode::Direct
+            }
         } else if writable {
             CommitMode::Direct
         } else {
@@ -375,42 +380,74 @@ impl Volume {
         })
     }
 
-    /// Replay the log if it contains committed transactions.
+    /// Refuse a read-write mount when the log holds unapplied records.
     ///
-    /// This scans the log region for committed transactions and applies
-    /// any buffer items to the device.  A crash-consistent image has an
-    /// empty (or already-replayed) log, so this is a no-op for most mounts.
-    #[allow(dead_code)] // Superseded by recover_log_with_device; kept for API completeness.
-    fn recover_log(device_name: &Path, device: &BlockDevice, sb: &Sb) -> FsResult<()> {
-        // Open the device from the path for the BlockReader
-        let mut reader = BlockReader::open(device_name)?;
-        let recovery = LogRecovery::analyze(&mut reader, sb)?;
-        if recovery.committed_count() > 0 {
-            let mut replayer = LogReplayer::new(device, sb);
-            let blocks = replayer.replay(&recovery)?;
-            debug!("recovered {} blocks from log", blocks);
+    /// xfuse does not yet understand real XFS log records, so it cannot replay
+    /// them.  A read-write mount on a dirty log would leave the image in an
+    /// inconsistent state, so the mount is refused instead.
+    ///
+    /// The head is the block of the last current-cycle log record found in the
+    /// region; the tail is the superblock's last-written sequence
+    /// (`sb_lsn`, version 5).  When the head is beyond the tail, records have
+    /// not been applied to the main file system and the log is dirty.
+    fn refuse_dirty_log(device: Arc<BlockDevice>, sb: &Sb) -> FsResult<()> {
+        let log_blocks = sb.log_blocks_len();
+        if log_blocks == 0 {
+            return Ok(()); // no log region, nothing to be dirty
+        }
+        // The dirty-log check only applies to version 5 file systems, whose
+        // journal xfuse will one day write and replay.  Version 4 file systems
+        // are mounted read-write without consulting the log.
+        if !sb.has_crc() {
+            return Ok(());
+        }
+        let bs = u64::from(sb.sb_blocksize);
+        let start = sb.log_start_bytes();
+        let len = (log_blocks * bs) as usize;
+        let mut buf = vec![0u8; len];
+        device.read_at(&mut buf, start)?;
+
+        // The superblock's last-written sequence number: the checkpoint tail,
+        // stored at offset 240 (`sb_lsn`) in the version 5 superblock.
+        let mut current_cycle: u32 = 0;
+        let mut tail_block: u64 = 0;
+        let mut raw = [0u8; 8];
+        if device.read_at(&mut raw, 240).is_ok() {
+            let lsb = u64::from_be_bytes(raw);
+            current_cycle = (lsb >> 32) as u32;
+            tail_block = lsb & 0xFFFFFFFF;
+        }
+
+        let mut head_block: Option<u64> = None;
+        for i in 0..log_blocks {
+            let at = (i as usize) * bs as usize;
+            if at + 48 > buf.len() {
+                break;
+            }
+            if u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) != XLOG_HEADER_MAGIC_NUM {
+                continue;
+            }
+            if let Ok(header) = XlogRecHeader::decode(&buf[at..]) {
+                if current_cycle == 0 {
+                    current_cycle = current_cycle.max(header.cycle);
+                }
+                if header.cycle == current_cycle {
+                    let blk = header.lsn.block() as u64;
+                    head_block = head_block.map(|m| m.max(blk)).or(Some(blk));
+                }
+            }
+        }
+
+        if let Some(head) = head_block {
+            if head > tail_block {
+                return Err(FsError::Corrupt {
+                    what: "the log holds unapplied records; refusing read-write mount".into(),
+                });
+            }
         }
         Ok(())
     }
 
-    /// Replay the log, optionally from an external log device.
-    fn recover_log_with_device(
-        device: Arc<BlockDevice>,
-        log_device: Option<Arc<BlockDevice>>,
-        sb: &Sb,
-    ) -> FsResult<()> {
-        let log_dev = log_device.unwrap_or_else(|| Arc::clone(&device));
-        let mut reader = BlockReader::from_device(log_dev);
-        let recovery = LogRecovery::analyze(&mut reader, sb)?;
-        if recovery.committed_count() > 0 {
-            let mut replayer = LogReplayer::new(&device, sb);
-            let blocks = replayer.replay(&recovery)?;
-            debug!("recovered {} blocks from log", blocks);
-        }
-        Ok(())
-    }
-
-    /// Replay the log, optionally from an external log device.
     /// Test-only accessor: delegates to `State::add_dirent`.
     #[allow(dead_code)]
     pub fn add_dirent(&self, parent: u64, name: &[u8], ino: u64, ftype: u8) -> FsResult<()> {

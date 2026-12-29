@@ -56,9 +56,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crc::{Crc, CRC_32_ISCSI};
+
 use super::{
     block_device::BlockDevice,
     error::{FsError, FsResult},
+    sb::Sb,
 };
 
 /// What the cache knows about a resident block.
@@ -88,6 +91,10 @@ impl BlockState {
 struct CachedBlock {
     state: BlockState,
     data:  Vec<u8>,
+    /// Offset of the CRC field within the block, for version 5 file systems.
+    /// `None` for blocks that do not carry a checksum (version 4) or whose
+    /// checksum offset is not known to this writer.
+    crc_offset: Option<usize>,
 }
 
 /// A cache of fixed-size file system blocks, keyed by their byte offset in the
@@ -221,6 +228,7 @@ impl BlockCache {
                 CachedBlock {
                     state: BlockState::Clean,
                     data,
+                    crc_offset: None,
                 },
             );
             self.order.push_back(offset);
@@ -243,6 +251,7 @@ impl BlockCache {
                 CachedBlock {
                     state: BlockState::Clean,
                     data,
+                    crc_offset: None,
                 },
             );
             self.order.push_back(offset);
@@ -289,6 +298,37 @@ impl BlockCache {
         Ok(())
     }
 
+    /// Record the offset of the CRC field within the block at `block_offset`,
+    /// so that `commit` can recompute the version 5 checksum when the block is
+    /// written back.  Callers that serialize a checksummed structure (inode,
+    /// directory, btree block, allocation group header) call this after
+    /// fetching the block for modification.
+    pub fn set_crc_offset(&mut self, block_offset: u64, crc_offset: usize) -> FsResult<()> {
+        let block = self
+            .blocks
+            .get_mut(&block_offset)
+            .ok_or_else(|| FsError::corrupt("block is not resident"))?;
+        block.crc_offset = Some(crc_offset);
+        Ok(())
+    }
+
+    /// Recompute the version 5 metadata checksum for `data` and patch it into
+    /// the CRC field at `crc_offset`.  The CRC covers the block with the CRC
+    /// field itself treated as zero, and is stored little-endian (as XFS
+    /// requires for all checksummed metadata fields).
+    fn patch_block_crc(data: &mut [u8], crc_offset: usize) -> FsResult<()> {
+        if data.len() < crc_offset + 4 {
+            return Err(FsError::corrupt(
+                "block is too short to hold its checksum field",
+            ));
+        }
+        data[crc_offset..crc_offset + 4].fill(0);
+        const CASTAGNOLI: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+        let crc = CASTAGNOLI.checksum(data);
+        data[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
     /// Write every modified block back to `device`, in ascending offset order.
     ///
     /// After this returns, the blocks are `Committed` and the device has been
@@ -297,7 +337,11 @@ impl BlockCache {
     /// the ones that were not are still `Dirty`; the caller is expected to
     /// report the failure and stop touching the file system, because the image
     /// no longer matches the transaction.
-    pub fn commit(&mut self, device: &BlockDevice) -> FsResult<()> {
+    ///
+    /// For version 5 file systems, each dirty block whose CRC offset is known
+    /// has its checksum recomputed over the block with the CRC field zeroed,
+    /// so that the on-disk structure passes the kernel's checksum validation.
+    pub fn commit(&mut self, device: &BlockDevice, sb: &Sb) -> FsResult<()> {
         if !device.is_writable() {
             // Nothing should have been modified in the first place.  Say so
             // loudly rather than pretending the commit worked.
@@ -308,7 +352,13 @@ impl BlockCache {
         let mut failed = None;
         for offset in self.dirty_blocks() {
             let block = self.blocks.get(&offset).expect("dirty block is resident");
-            if let Err(e) = device.write_at(&block.data, offset) {
+            let mut data = block.data.clone();
+            if sb.has_crc() {
+                if let Some(crc_offset) = block.crc_offset {
+                    Self::patch_block_crc(&mut data, crc_offset)?;
+                }
+            }
+            if let Err(e) = device.write_at(&data, offset) {
                 failed = Some(e);
                 break;
             }
@@ -319,7 +369,7 @@ impl BlockCache {
         device.flush()?;
         match failed {
             Some(e) => Err(FsError::Io(e)),
-            None => Ok(()),
+            None => Ok(())
         }
     }
 
@@ -363,6 +413,13 @@ mod t {
         (f, dev)
     }
 
+    fn sb() -> Sb {
+        let mut sb: Sb = unsafe { std::mem::zeroed() };
+        sb.sb_blocksize = BS as u32;
+        sb.sb_blocklog = 9;
+        sb
+    }
+
     /// Distinct blocks must stay distinct, and a block that has not been
     /// written must read back as it was.
     #[test]
@@ -375,7 +432,7 @@ mod t {
             block.fill(i as u8);
         }
         assert_eq!(cache.dirty_count(), 4);
-        cache.commit(&dev).unwrap();
+        cache.commit(&dev, &sb()).unwrap();
         for i in 0..4u64 {
             assert_eq!(cache.state(i * BS as u64), Some(BlockState::Committed));
         }
@@ -418,7 +475,7 @@ mod t {
         let mut cache = BlockCache::new(BS, 8);
         cache.write_within_block(&dev, 3, b"abcdef").unwrap();
         assert_eq!(cache.state(0), Some(BlockState::Dirty));
-        cache.commit(&dev).unwrap();
+        cache.commit(&dev, &sb()).unwrap();
         cache.invalidate();
 
         let data = cache.read_block(&dev, 0).unwrap();
@@ -450,7 +507,7 @@ mod t {
         f.as_file().set_len(BS as u64 * 8).unwrap();
         let dev = BlockDevice::open(f.path(), Access::ReadOnly).unwrap();
         let mut cache = BlockCache::new(BS, 8);
-        let err = cache.commit(&dev).unwrap_err();
+        let err = cache.commit(&dev, &sb()).unwrap_err();
         assert_eq!(err.errno(), libc::EROFS);
     }
 

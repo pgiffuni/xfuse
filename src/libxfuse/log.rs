@@ -263,8 +263,8 @@ impl XlogRecHeader {
             cycle: w(1),
             version: w(2),
             len: w(3),
-            lsn: be64(4).into(),
-            tail_lsn: be64(6).into(),
+            lsn: be64(16).into(),
+            tail_lsn: be64(24).into(),
             crc: u32::from_le_bytes(block[32..36].try_into().unwrap()),
             prev_block: w(9),
             num_logops: w(10),
@@ -690,7 +690,10 @@ impl<'a> LogWriter<'a> {
     ///
     /// This builds a complete log record with the accumulated operations and
     /// writes it to the log region. The header and data region are written
-    /// together.
+    /// together.  The record never extends past the end of the log: when it
+    /// would run past `log_end` it wraps back to `log_start`, and a record that
+    /// cannot fit in the log at all is refused rather than written past the
+    /// region.
     pub fn flush(&mut self, _tid: u32) -> FsResult<XlogLsn> {
         let data_len = self.pending.len() as u32;
         let lsn = XlogLsn::new(self.cycle, (self.pos / XLOG_HEADER_SIZE as u64) as u32);
@@ -720,12 +723,39 @@ impl<'a> LogWriter<'a> {
         };
         record[32..36].copy_from_slice(&crc.to_le_bytes());
 
-        self.device.write_at(&record, self.pos)?;
+        let bs = u64::from(self.sb.sb_blocksize);
+        let log_size = self.sb.log_blocks_len() * bs;
+        let log_start = self.sb.log_start_bytes();
+        let log_end = log_start + log_size;
+        let record_len = record.len() as u64;
+
+        if log_size == 0 {
+            return Err(FsError::corrupt("file system has no log region"));
+        }
+        if record_len > log_size {
+            return Err(FsError::invalid(
+                libc::ENOSPC,
+                format!(
+                    "log record of {} bytes does not fit in a {} byte log",
+                    record_len, log_size
+                ),
+            ));
+        }
+        // Never write past the end of the log: wrap back to the start when the
+        // record would overrun.  Wrapping onto unflushed metadata is safe here
+        // only because the data device write happens after the log flush in
+        // commit_journal, so a crash between the two still has the log record
+        // to replay.
+        let pos = if self.pos + record_len > log_end {
+            log_start
+        } else {
+            self.pos
+        };
+        self.device.write_at(&record, pos)?;
         self.device.flush()?;
 
-        // Advance position using data_len (before clearing pending) to
-        // prevent the next record from overwriting this one.
-        self.pos = self.next_record_offset_with_size(data_len as usize);
+        // Advance position past this record, wrapping within the log region.
+        self.pos = self.next_record_offset_with_size(data_len as usize, pos);
         self.pending.clear();
         self.op_count = 0;
 
@@ -786,10 +816,33 @@ impl<'a> LogWriter<'a> {
         };
         full_record[32..36].copy_from_slice(&crc.to_le_bytes());
 
-        self.device.write_at(&full_record, self.pos)?;
+        let bs = u64::from(self.sb.sb_blocksize);
+        let log_size = self.sb.log_blocks_len() * bs;
+        let log_start = self.sb.log_start_bytes();
+        let log_end = log_start + log_size;
+        let record_len = full_record.len() as u64;
+
+        if log_size == 0 {
+            return Err(FsError::corrupt("file system has no log region"));
+        }
+        if record_len > log_size {
+            return Err(FsError::invalid(
+                libc::ENOSPC,
+                format!(
+                    "log record of {} bytes does not fit in a {} byte log",
+                    record_len, log_size
+                ),
+            ));
+        }
+        let pos = if self.pos + record_len > log_end {
+            log_start
+        } else {
+            self.pos
+        };
+        self.device.write_at(&full_record, pos)?;
         self.device.flush()?;
-        let result = XlogLsn::new(self.cycle, (self.pos / XLOG_HEADER_SIZE as u64) as u32);
-        self.pos = self.next_record_offset_with_size(0);
+        let result = XlogLsn::new(self.cycle, (pos / XLOG_HEADER_SIZE as u64) as u32);
+        self.pos = self.next_record_offset_with_size(0, pos);
         Ok(result)
     }
 
@@ -812,14 +865,15 @@ impl<'a> LogWriter<'a> {
         Ok(())
     }
 
-    /// Advance to the next record boundary, accounting for a specific data size.
-    fn next_record_offset_with_size(&self, data_len: usize) -> u64 {
+    /// Advance to the next record boundary, accounting for a specific data size,
+    /// wrapping within the log region.
+    fn next_record_offset_with_size(&self, data_len: usize, pos: u64) -> u64 {
         let bs = u64::from(self.sb.sb_blocksize);
         let log_size = self.sb.log_blocks_len() * bs;
         if log_size == 0 {
-            return self.pos + XLOG_HEADER_SIZE as u64 + data_len as u64;
+            return pos + XLOG_HEADER_SIZE as u64 + data_len as u64;
         }
-        let header_end = self.pos + XLOG_HEADER_SIZE as u64;
+        let header_end = pos + XLOG_HEADER_SIZE as u64;
         let record_end = header_end + data_len as u64;
         let rounded = record_end.div_ceil(bs) * bs;
         let wrapped = (rounded - self.sb.log_start_bytes()) % log_size;

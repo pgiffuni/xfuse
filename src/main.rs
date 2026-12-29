@@ -46,21 +46,24 @@ struct App {
     #[arg(short)]
     foreground: bool,
 
-    /// Disable the XFS journal for crash-safe writes.
+    /// Enable the XFS journal for crash-safe writes.
     ///
-    /// xfuse mounts read-write by default with journaling enabled, which
-    /// writes changes to the XFS log first for crash safety.  Pass `--no-journal`
-    /// to disable write-ahead logging; a crash (power loss, SIGKILL, etc.)
-    /// mid-write can then leave the filesystem inconsistent.
+    /// Not yet implemented: the XFS journal is unsafe and disabled until the
+    /// real log record format and recovery are written.  Passing `--journal`
+    /// makes xfuse exit with an error rather than risk corrupting the image.
+    #[arg(long = "journal")]
+    journal: bool,
+
+    /// Disable write-ahead logging.  xfuse mounts read-write with the journal
+    /// off by default, so this is the safe, supported mode; a crash (power loss,
+    /// SIGKILL, etc.) mid-write can leave the filesystem inconsistent until the
+    /// journal is implemented.
     #[arg(long = "no-journal")]
     no_journal: bool,
 
     /// Use an external device for the XFS journal.
     ///
-    /// When set, the log is written to the specified file instead of the
-    /// internal log region in the main image.  This is useful for separating
-    /// log I/O from data I/O for performance, or for using a separate device
-    /// with higher write endurance.
+    /// Not yet implemented: the journal is written to the internal log region.
     #[arg(long = "journal-device", value_name = "DEVICE")]
     log_device: Option<PathBuf>,
 
@@ -110,15 +113,16 @@ fn main() {
         MountOption::Subtype("xfs".to_string()),
     ];
 
-    let journal = !app.no_journal;
-    if journal {
-        eprintln!("journaling enabled: writes will be protected by the XFS log");
-    } else {
-        eprintln!(
-            "warning: mounting read-write without --no-journal.  A crash (power loss, SIGKILL, \
-             etc.) mid-write can leave the filesystem inconsistent."
-        );
+    // The journal is not yet implemented: the real XFS log record format and
+    // recovery have not been written, so enabling it would corrupt the image.
+    // Refuse outright rather than silently write bad records.
+    if app.journal {
+        eprintln!("xfs-fuse: --journal is not yet implemented");
+        eprintln!("  the XFS journal is unsafe and disabled until real log records and");
+        eprintln!("  recovery are written; mount without --journal (direct mode) instead.");
+        std::process::exit(1);
     }
+    let journal = false;
 
     // geteuid is always safe
     let mut acl = SessionACL::Owner;

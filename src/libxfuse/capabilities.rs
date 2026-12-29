@@ -52,30 +52,55 @@
 //!
 //! | Feature | Why it blocks writing |
 //! |:--------|:---------------------|
-//! | reflink | An extent may be shared between two files.  Overwriting one of them in place would change both.  Telling them apart needs the reference count B+tree. |
+//! | finobt | Free-inode B+tree records must be updated when inodes are allocated and freed. |
 //! | rmapbt | Block ownership is recorded twice.  Allocating and freeing without updating the reverse map leaves the two disagreeing. |
+//! | reflink | An extent may be shared between two files.  Overwriting one of them in place would change both.  Telling them apart needs the reference count B+tree. |
+//! | inobtcount | The inode-count B+tree must be updated when inodes are allocated and freed. |
 //! | sparse inodes | Inode numbers are no longer dense, so the "next free inode" arithmetic that allocation depends on is different. |
 //! | real-time device | Data blocks live on a second image with its own allocator. |
 //! | metadata directory | Metadata can live in a directory tree of its own, away from the data. |
 //! | zoned | The device is a zoned device with its own write rules. |
 //! | quota | Blocks and inodes are accounted against a quota that this code does not yet update. |
 //! | needs repair | The image is already marked as damaged. |
+//! | bigtime | Wide timestamps are an *incompat* feature this writer does not maintain. |
 
 use std::fmt;
 
 use super::sb::Sb;
 
 /// A read-only-compat feature that the on-disk format defines.
-const RO_COMPAT_REFLINK: u32 = 0x0000_0001;
+///
+/// Any bit outside this set is unknown to xfuse and refuses a read-write
+/// mount: a writer must not touch structures it does not understand.
+const RO_COMPAT_FINOBT: u32 = 0x0000_0001;
 const RO_COMPAT_RMAPBT: u32 = 0x0000_0002;
-const RO_COMPAT_BIGTIME: u32 = 0x0000_0008;
+const RO_COMPAT_REFLINK: u32 = 0x0000_0004;
+const RO_COMPAT_INOBTCNT: u32 = 0x0000_0008;
+/// Every read-only-compat bit xfuse understands.
+const RO_COMPAT_KNOWN: u32 =
+    RO_COMPAT_FINOBT | RO_COMPAT_RMAPBT | RO_COMPAT_REFLINK | RO_COMPAT_INOBTCNT;
 
 /// An incompatible feature that the on-disk format defines.
+///
+/// Any bit outside this set is unknown to xfuse and refuses a read-write
+/// mount.
 const INCOMPAT_SPINODES: u32 = 0x0000_0002;
 const INCOMPAT_META_UUID: u32 = 0x0000_0004;
+const INCOMPAT_BIGTIME: u32 = 0x0000_0008;
 const INCOMPAT_NEEDSREPAIR: u32 = 0x0000_0010;
 const INCOMPAT_METADIR: u32 = 0x0000_0100;
 const INCOMPAT_ZONED: u32 = 0x0000_0200;
+/// Ftype is understood (directory entries carry a file type) and is safe to
+/// write; it is listed here only so it is not treated as an unknown bit.
+const INCOMPAT_FTYPE: u32 = 0x0000_0001;
+/// Every incompatible bit xfuse understands.
+const INCOMPAT_KNOWN: u32 = INCOMPAT_FTYPE
+    | INCOMPAT_SPINODES
+    | INCOMPAT_META_UUID
+    | INCOMPAT_BIGTIME
+    | INCOMPAT_NEEDSREPAIR
+    | INCOMPAT_METADIR
+    | INCOMPAT_ZONED;
 
 /// What this implementation supports, and why not.
 #[derive(Debug)]
@@ -94,18 +119,21 @@ impl FsCapabilities {
     pub fn inspect(sb: &Sb, has_rt_device: bool) -> Self {
         let mut write_blockers = Vec::new();
 
-        if sb.read_only_compat(RO_COMPAT_REFLINK) {
-            write_blockers.push("reflink");
+        if sb.read_only_compat(RO_COMPAT_FINOBT) {
+            write_blockers.push("finobt");
         }
         if sb.read_only_compat(RO_COMPAT_RMAPBT) {
             write_blockers.push("rmapbt");
         }
-        if sb.read_only_compat(RO_COMPAT_BIGTIME) {
-            // Big timestamps are read and written correctly, but an image that
-            // has the feature may also have inodes that use it, and those
-            // inodes are only allowed to keep their timestamps in the wide
-            // form.  Until the writer has been proven against real big-time
-            // images, refuse rather than guess.
+        if sb.read_only_compat(RO_COMPAT_REFLINK) {
+            write_blockers.push("reflink");
+        }
+        if sb.read_only_compat(RO_COMPAT_INOBTCNT) {
+            write_blockers.push("inobtcount");
+        }
+        if sb.incompat(INCOMPAT_BIGTIME) {
+            // Big timestamps are read correctly, but the writer does not
+            // maintain the wide form, so refuse rather than guess.
             write_blockers.push("bigtime");
         }
         if sb.incompat(INCOMPAT_SPINODES) {
@@ -125,6 +153,17 @@ impl FsCapabilities {
         }
         if sb.sb_rblocks > 0 || has_rt_device {
             write_blockers.push("real-time device");
+        }
+
+        // Any feature bit xfuse does not understand makes a read-write mount
+        // unsafe: the writer cannot keep those structures consistent.
+        let ro_compat = sb.features_ro_compat();
+        if ro_compat & !RO_COMPAT_KNOWN != 0 {
+            write_blockers.push("unknown ro_compat feature");
+        }
+        let incompat = sb.features_incompat_bits();
+        if incompat & !INCOMPAT_KNOWN != 0 {
+            write_blockers.push("unknown incompat feature");
         }
 
         let writable = write_blockers.is_empty();
@@ -196,10 +235,10 @@ mod t {
     fn features_block_writing() {
         for (name, set) in [
             (
-                "reflink",
+                "finobt",
                 (
                     Sb::set_read_only_compat as fn(&mut Sb, u32),
-                    RO_COMPAT_REFLINK,
+                    RO_COMPAT_FINOBT,
                 ),
             ),
             (
@@ -210,11 +249,22 @@ mod t {
                 ),
             ),
             (
-                "bigtime",
+                "reflink",
                 (
                     Sb::set_read_only_compat as fn(&mut Sb, u32),
-                    RO_COMPAT_BIGTIME,
+                    RO_COMPAT_REFLINK,
                 ),
+            ),
+            (
+                "inobtcount",
+                (
+                    Sb::set_read_only_compat as fn(&mut Sb, u32),
+                    RO_COMPAT_INOBTCNT,
+                ),
+            ),
+            (
+                "bigtime",
+                (Sb::set_incompat as fn(&mut Sb, u32), INCOMPAT_BIGTIME),
             ),
             (
                 "sparse inodes",
