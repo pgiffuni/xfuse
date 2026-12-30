@@ -69,6 +69,7 @@ mod dir_store;
 mod error;
 #[allow(dead_code)]
 mod extent;
+mod filemap;
 #[allow(dead_code)]
 pub mod format;
 #[allow(dead_code)]

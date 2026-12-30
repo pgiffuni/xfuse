@@ -1515,6 +1515,12 @@ impl<'a, B: GroupBlocks> FreeSpace<'a, B> {
         })
     }
 
+    /// The roots of the by-block and by-length trees, which change when a tree
+    /// grows or loses a level.
+    pub const fn roots(&self) -> (XfsAgblock, XfsAgblock) {
+        (self.by_block_root, self.by_size_root)
+    }
+
     /// How many blocks the group has free, and the longest run among them: the
     /// two numbers its header keeps.
     pub fn summaries(&mut self) -> FsResult<(u64, u32)> {
@@ -1602,10 +1608,101 @@ impl<'a, B: GroupBlocks> FreeSpace<'a, B> {
         // The same run, in the other tree.  If the two trees disagree about it,
         // that is a damaged file system and the right answer is to say so rather
         // than to take blocks from one of them.
-        let _ = take_in_tree(self.blocks, block, by_block_root, start, count, run)?;
-        let _ = take_in_tree(self.blocks, size, by_size_root, start, count, run)?;
+        self.by_block_root = take_in_tree(self.blocks, block, by_block_root, start, count, run)?;
+        // What is left of the run is shorter, so it may belong earlier in the
+        // tree ordered by length.  It can be shortened where it is only if no
+        // run now sorts after it.
+        let rest = (run.len > count).then(|| FreeRun {
+            start: start + count,
+            len:   run.len - count,
+        });
+        let moved = match rest {
+            Some(rest) => {
+                self.runs()?.iter().any(|r| {
+                    (r.len, r.start) < (run.len, run.start) &&
+                        (r.len, r.start) > (rest.len, rest.start)
+                })
+            }
+            None => false,
+        };
+        match rest {
+            Some(rest) if moved => {
+                reorder_run(self.blocks, size, by_size_root, run, rest)?;
+            }
+            _ => {
+                self.by_size_root =
+                    take_in_tree(self.blocks, size, by_size_root, start, count, run)?;
+            }
+        }
         Ok(Some(FreeRun { start, len: count }))
     }
+}
+
+/// Replace the record `old` with `new`, which sorts elsewhere, without changing
+/// the shape of the tree: every leaf keeps its number of records, and they are
+/// passed along from leaf to leaf to stay in order.
+fn reorder_run<B: GroupBlocks>(
+    blocks: &mut B,
+    geometry: GroupGeometry,
+    root: XfsAgblock,
+    old: FreeRun,
+    new: FreeRun,
+) -> FsResult<()> {
+    /// The leaves under `block` in tree order, and the interior nodes with
+    /// children before parents.
+    fn collect<B: GroupBlocks>(
+        blocks: &mut B,
+        geometry: GroupGeometry,
+        block: XfsAgblock,
+        leaves: &mut Vec<XfsAgblock>,
+        interior: &mut Vec<XfsAgblock>,
+    ) -> FsResult<()> {
+        let node = read_node(blocks, geometry, block)?;
+        if node.is_leaf() {
+            leaves.push(block);
+            return Ok(());
+        }
+        for child in node.children()? {
+            collect(blocks, geometry, child, leaves, interior)?;
+        }
+        interior.push(block);
+        Ok(())
+    }
+
+    let (mut leaves, mut interior) = (Vec::new(), Vec::new());
+    collect(blocks, geometry, root, &mut leaves, &mut interior)?;
+
+    let mut runs = Vec::new();
+    let mut counts = Vec::with_capacity(leaves.len());
+    for &leaf in &leaves {
+        let held = read_node(blocks, geometry, leaf)?.runs()?;
+        counts.push(held.len());
+        runs.extend(held);
+    }
+    let at = runs.iter().position(|r| *r == old).ok_or_else(|| {
+        FsError::corrupt(format!("no leaf of the tree holds the run {old:?}"))
+    })?;
+    runs.remove(at);
+    let at = runs
+        .iter()
+        .position(|r| (new.len, new.start) < (r.len, r.start))
+        .unwrap_or(runs.len());
+    runs.insert(at, new);
+
+    let mut rest = &runs[..];
+    for (&leaf, &n) in leaves.iter().zip(&counts) {
+        let (these, after) = rest.split_at(n);
+        let mut node = read_node(blocks, geometry, leaf)?;
+        node.set_runs(these)?;
+        blocks.put(leaf, node.into_bytes())?;
+        rest = after;
+    }
+    for block in interior {
+        let mut node = read_node(blocks, geometry, block)?;
+        refresh_keys(blocks, geometry, &mut node)?;
+        blocks.put(block, node.into_bytes())?;
+    }
+    Ok(())
 }
 
 /// Read one node out of a group, and check that it is a node of the tree being
@@ -1741,6 +1838,42 @@ fn put_or_split<B: GroupBlocks>(
     Ok(())
 }
 
+/// Give the interior node in `block` one more child, at `index`.  A full node
+/// is split first, and the new right half is returned for the level above.
+fn add_child<B: GroupBlocks>(
+    blocks: &mut B,
+    geometry: GroupGeometry,
+    block: XfsAgblock,
+    index: usize,
+    separator: (u32, u32),
+    child: XfsAgblock,
+) -> FsResult<Option<(XfsAgblock, (u32, u32))>> {
+    let mut node = read_node(blocks, geometry, block)?;
+    match node.insert_child(index, separator, child) {
+        Ok(()) => {
+            refresh_keys(blocks, geometry, &mut node)?;
+            blocks.put(block, node.into_bytes())?;
+            Ok(None)
+        }
+        Err(FsError::NoSpace) => {
+            let half = node.numrecs() as usize / 2;
+            let (left, right, up) = node.split()?;
+            blocks.put(block, left)?;
+            let right_block = blocks.take_btree_block()?;
+            blocks.put(right_block, right)?;
+            link_split(blocks, geometry, block, right_block)?;
+            let (into, at) = if index <= half {
+                (block, index)
+            } else {
+                (right_block, index - half)
+            };
+            add_child(blocks, geometry, into, at, separator, child)?;
+            Ok(Some((right_block, up)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Put a node that has just been split into the sibling chain.
 ///
 /// The two halves start out carrying the links the whole node had, which is
@@ -1819,62 +1952,7 @@ pub fn insert_in_tree<B: GroupBlocks>(
     runs.insert(at, run);
     put_or_split(blocks, geometry, leaf, leaf_node, runs, &mut pending)?;
 
-    // And then up the tree, one split at a time.
-    for (parent_block, index) in path.iter().rev() {
-        let mut parent = read_node(blocks, geometry, *parent_block)?;
-        if let Some((child, separator)) = pending.take() {
-            // The split child is the one this level sent us down through, so
-            // the new entry goes directly after it.
-            // Written on exactly one path, and which one matters: on a split the
-            // left half has **already** gone into this block, and writing the
-            // unsplit node over it again would throw the split away while the new
-            // right-hand node stayed recorded in the grandparent.  The result is a
-            // node the parent does not reference and a grandparent that does --
-            // and every record in the unreachable node is a record the tree now
-            // claims twice over, which is what `xfs_repair` reports as a block
-            // "multiply claimed by bno space tree".
-            match parent.insert_child(index + 1, separator, child) {
-                Ok(()) => {
-                    blocks.put(*parent_block, parent.into_bytes())?;
-                }
-                Err(FsError::NoSpace) => {
-                    let (left, right, up) = parent.split()?;
-                    blocks.put(*parent_block, left)?;
-                    let right_block = blocks.take_btree_block()?;
-                    blocks.put(right_block, right)?;
-                    link_split(blocks, geometry, *parent_block, right_block)?;
-                    pending = Some((right_block, up));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    // A split that is still unaccounted for came out of the root, so the root
-    // was a leaf holding more than a whole level's worth of records.  The tree
-    // grows a level: the old root becomes its first child.
-    if let Some((child, separator)) = pending {
-        // The new root is built out of the old root's bytes rather than out of
-        // nothing.  A node's checksum is taken over its own bytes, including
-        // the file system's identifier and the group's number, and a block that
-        // has never held a node has neither; borrowing the old root's is both
-        // correct and the only way to get a checksum that verifies.  The old
-        // root then carries on as the first child of the new one.
-        let old = read_node(blocks, geometry, root)?;
-        let level = old.level();
-        let mut parent =
-            FreeSpaceNode::from_bytes(old.into_bytes(), geometry.has_crc, geometry.by_block)?;
-        parent.set_level(level + 1);
-        parent.set_child_pointers(&[root, child])?;
-        refresh_keys(blocks, geometry, &mut parent)?;
-        let _ = separator;
-        parent.set_left_sibling(NULL_AGBLOCK);
-        parent.set_right_sibling(NULL_AGBLOCK);
-        let fresh = blocks.take_btree_block()?;
-        blocks.put(fresh, parent.into_bytes())?;
-        return Ok(fresh);
-    }
-    Ok(root)
+    walk_up(blocks, geometry, root, leaf, &path, pending)
 }
 
 /// Give a run back to the tree.
@@ -1905,11 +1983,25 @@ fn walk_up<B: GroupBlocks>(
     root: XfsAgblock,
     leaf: XfsAgblock,
     path: &[(XfsAgblock, usize)],
-    pending: Option<(XfsAgblock, (u32, u32))>,
+    mut pending: Option<(XfsAgblock, (u32, u32))>,
 ) -> FsResult<XfsAgblock> {
     let mut child = leaf;
     for (parent_block, index) in path.iter().rev() {
         let mut parent = read_node(blocks, geometry, *parent_block)?;
+        // A node split off below is the new right-hand neighbour of the child
+        // this path came through, and belongs beside it.
+        if let Some((new_child, separator)) = pending.take() {
+            pending = add_child(
+                blocks,
+                geometry,
+                *parent_block,
+                index + 1,
+                separator,
+                new_child,
+            )?;
+            child = *parent_block;
+            continue;
+        }
         let child_node = read_node(blocks, geometry, child)?;
         if child_node.numrecs() == 0 {
             unlink_child(blocks, geometry, &parent, *index)?;
@@ -1921,7 +2013,7 @@ fn walk_up<B: GroupBlocks>(
             // group -- onto the free list, or into free space -- so it is asked of
             // the group rather than decided here.
             blocks.give_back_btree_block(child)?;
-        } else if child_node.wants_merging() && parent.numrecs() > 1 {
+        } else if child_node.is_leaf() && child_node.wants_merging() && parent.numrecs() > 1 {
             // Into the sibling on its left if there is one, so that its records
             // end up where the tree's order says, and into the one on its right
             // otherwise.  Which side the sibling is on decides the order the
@@ -2218,26 +2310,37 @@ fn path_to_leaf<B: GroupBlocks>(
     root: XfsAgblock,
     leaf: XfsAgblock,
 ) -> FsResult<Vec<(XfsAgblock, usize)>> {
-    let mut path = Vec::new();
-    let mut block = root;
-    loop {
+    fn search<B: GroupBlocks>(
+        blocks: &mut B,
+        geometry: GroupGeometry,
+        block: XfsAgblock,
+        leaf: XfsAgblock,
+        path: &mut Vec<(XfsAgblock, usize)>,
+    ) -> FsResult<bool> {
+        if block == leaf {
+            return Ok(true);
+        }
         let node = read_node(blocks, geometry, block)?;
         if node.is_leaf() {
-            if block == leaf {
-                return Ok(path);
-            }
-            return Err(FsError::corrupt(format!(
-                "the tree's leaf level does not contain block {leaf}"
-            )));
+            return Ok(false);
         }
-        let children = node.children()?;
-        let index = children.iter().position(|c| *c == leaf).ok_or_else(|| {
-            FsError::corrupt(format!(
-                "block {leaf} is not a child of the node in block {block}"
-            ))
-        })?;
-        path.push((block, index));
-        block = children[index];
+        for (index, child) in node.children()?.into_iter().enumerate() {
+            path.push((block, index));
+            if search(blocks, geometry, child, leaf, path)? {
+                return Ok(true);
+            }
+            path.pop();
+        }
+        Ok(false)
+    }
+
+    let mut path = Vec::new();
+    if search(blocks, geometry, root, leaf, &mut path)? {
+        Ok(path)
+    } else {
+        Err(FsError::corrupt(format!(
+            "the tree does not contain the leaf in block {leaf}"
+        )))
     }
 }
 
@@ -4966,7 +5069,10 @@ mod model {
                 let count = 1 + (next() % 5) as u32;
                 let got = {
                     let mut space = FreeSpace::new(&mut blocks, geometry, roots.0, roots.1);
-                    space.allocate(count).expect("allocate")
+                    let got = space.allocate(count).expect("allocate");
+                    // Taking can leave a tree a level shorter.
+                    roots = space.roots();
+                    got
                 };
                 // Out of room is a legitimate answer, and is not a failure.
                 if let Some(run) = got {

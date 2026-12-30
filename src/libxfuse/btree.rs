@@ -804,30 +804,6 @@ impl BmbtLeafBlock {
         Self::max_records(sb_blocksize, has_crc) / 2
     }
 
-    /// How to divide `count` records among leaves of this shape.
-    ///
-    /// Not `chunks(max)`, which fills every leaf and leaves a remainder: the
-    /// remainder becomes the last leaf, and a last leaf holding less than
-    /// `min_records` is exactly what `xfs_repair` complains about.  So the
-    /// number of leaves is fixed first and the records spread evenly over them,
-    /// which keeps every leaf inside the range the format's occupancy rule
-    /// describes.
-    ///
-    /// Returns the number of leaves, or `None` when the records cannot be divided
-    /// legally.
-    pub fn leaves_for(count: usize, sb_blocksize: usize, has_crc: bool) -> Option<usize> {
-        if count == 0 {
-            return None;
-        }
-        let room = Self::max_records(sb_blocksize, has_crc);
-        let leaves = count.div_ceil(room);
-        let per = count.div_ceil(leaves);
-        if per > room || per < Self::min_records(sb_blocksize, has_crc) {
-            return None;
-        }
-        Some(leaves)
-    }
-
     /// Insert a record into this leaf, returning the split result if the leaf overflows.
     /// Returns None if inserted without splitting, or Some((new_leaf, separator_key)) if split.
     #[allow(dead_code)]
@@ -1177,7 +1153,7 @@ pub trait Btree: BtreePriv {
         let idx = pp.saturating_sub(1);
 
         let mut guard = self.block_cache().lock().unwrap();
-        match &mut *guard {
+        let found = match &mut *guard {
             BtreeBlockCache::Intermediate(bci) => {
                 if self.level() <= 1 {
                     return Err(crate::libxfuse::EUCLEAN);
@@ -1227,7 +1203,13 @@ pub trait Btree: BtreePriv {
                     }
                 }
             }
-        }
+        }?;
+        // A hole that runs off the end of this subtree does not run to the end
+        // of the file if there is another subtree after it.
+        Ok(match (found, self.keys().get(idx + 1)) {
+            ((None, None), Some(next)) => (None, Some(next.br_startoff - logical_block)),
+            (found, _) => found,
+        })
     }
 }
 
@@ -3064,64 +3046,12 @@ impl BtreeRoot {
     where
         R: BufRead + Reader + Seek,
     {
-        let sb = super::volume::try_superblock().ok_or(libc::ENODEV)?;
-
-        let mut dblock = offset >> sb.sb_blocklog;
-        match self.map_block(buf_reader.by_ref(), dblock, true)? {
-            (None, Some(len)) => {
-                // A hole, followed by data
-                if whence == libc::SEEK_HOLE {
-                    Ok(offset)
-                } else {
-                    // It should be impossible to have two hole extents in a row.  But
-                    // double-check.
-                    debug_assert!(self
-                        .map_block(buf_reader.by_ref(), dblock + len, true)
-                        .unwrap()
-                        .0
-                        .is_some());
-                    Ok(offset + (len << sb.sb_blocklog))
-                }
-            }
-            (Some(_), None) => {
-                unreachable!(
-                    "Btree::map_block should never return None for the length of a data region"
-                );
-            }
-            (Some(_), Some(len)) => {
-                // In a data region
-                if whence == libc::SEEK_HOLE {
-                    // Scan for the next hole
-                    dblock += len;
-                    loop {
-                        match self.map_block(buf_reader.by_ref(), dblock, true)? {
-                            (Some(_fsblock), Some(len)) => {
-                                dblock += len;
-                            }
-                            (Some(_fsblock), None) => {
-                                unreachable!(
-                                    "Btree::map_block should never return None for the length of \
-                                     a data region"
-                                );
-                            }
-                            (None, _) => {
-                                return Ok(dblock << sb.sb_blocklog);
-                            }
-                        }
-                    }
-                } else {
-                    Ok(offset)
-                }
-            }
-            (None, None) => {
-                // A hole that extends to EOF
-                if whence == libc::SEEK_HOLE {
-                    Ok(offset)
-                } else {
-                    Err(libc::ENXIO)
-                }
-            }
-        }
+        // Holes and data can both continue from one leaf into the next, so
+        // search the whole list rather than one leaf at a time.
+        let (bmx, _) = self.all_extents(buf_reader)?;
+        let mut extents = bmx.extents().to_vec();
+        extents.sort_unstable_by_key(|e| e.br_startoff);
+        Bmx::from(extents).lseek(offset, whence)
     }
 
     pub fn new(

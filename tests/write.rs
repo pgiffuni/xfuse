@@ -931,6 +931,38 @@ fn growing_writes_are_visible_and_keep_their_order() {
     });
 }
 
+/// Writes into holes, enough of them that the extent map needs a b-tree with
+/// several leaves, and data that survives a shrink and a regrow as zeroes.
+#[test]
+fn writes_into_the_holes_of_a_sparse_file() {
+    require_fusefs!();
+    let image = writable_copy(&GOLDENV4, "sparse");
+    let mut expected = vec![0u8; 200 * 1024];
+    with_rw_mount_at(&image, "sparse", |mnt| {
+        let mut f = open_rw(&mnt.join("files/hello.txt"));
+        f.set_len(0).unwrap();
+        f.set_len(expected.len() as u64).unwrap();
+        // Back to front, so that every write lands in a hole.
+        for i in (0..100).rev() {
+            let at = i * 2048 + 100;
+            f.seek(SeekFrom::Start(at as u64)).unwrap();
+            f.write_all(&[i as u8 + 1; 700]).unwrap();
+            f.sync_all().unwrap();
+            expected[at..at + 700].fill(i as u8 + 1);
+        }
+        // Cut into the middle of a block and grow again.
+        f.set_len(100_000).unwrap();
+        f.set_len(expected.len() as u64).unwrap();
+        expected[100_000..].fill(0);
+    });
+    with_ro_mount(&image, "sparse-ro", |mnt| {
+        assert_eq!(read_file(&mnt.join("files/hello.txt")), expected);
+    });
+    if let Err(complaints) = xfs_repair_check(&image) {
+        panic!("xfs_repair is not happy: {complaints}");
+    }
+}
+
 /// The file system has to agree that the image is still a file system.
 #[test]
 fn a_grown_file_leaves_the_image_consistent() {

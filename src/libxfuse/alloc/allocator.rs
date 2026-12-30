@@ -623,19 +623,33 @@ pub fn allocate_in_group(
     // would undo all three, and a header charging for a node no tree holds is a
     // state `xfs_repair -n` reports.
     let (free, longest) = space.summaries()?;
+    let (by_block_root, by_size_root) = space.roots();
+    let by_length = GroupGeometry::new(sb.sb_agblocks, sb.has_crc(), false);
+    let block_level = tree_levels(&mut store, geometry, by_block_root)?;
+    let size_level = tree_levels(&mut store, by_length, by_size_root)?;
+    // The header is read again before it is written.  The tree work can reach
+    // it -- a merge releases a node and a split takes one off the free list --
+    // so the copy this function started with is out of date.
     agf = read_agf(transaction, sb, agno)?;
     let free = u32::try_from(free).map_err(|_| FsError::Corrupt {
         what: "a group claims more free blocks than a file system can hold".into(),
     })?;
     agf.set_free_blocks(free);
     agf.set_longest_free(longest);
-    // The b-tree roots are deliberately *not* written here: a merge cannot change
-    // them, because a merge removes a node rather than adding one, and a root that
-    // gained or lost a child would be a different operation from the one taking a
-    // record is.  A *split* can move a root, and only a split takes a block off
-    // the free list for a new one, which is the case this comment was written for.
+    agf.set_block_btree(by_block_root, block_level);
+    agf.set_extent_btree(by_size_root, size_level);
     write_agf(transaction, sb, agno, &mut agf)?;
     Ok(Some(run))
+}
+
+/// The height of the free space tree rooted at `root`.
+fn tree_levels<B: GroupBlocks>(
+    store: &mut B,
+    geometry: GroupGeometry,
+    root: u32,
+) -> FsResult<u32> {
+    let node = crate::libxfuse::alloc::free_space::read_node(store, geometry, root)?;
+    Ok(u32::from(node.level()) + 1)
 }
 
 /// Take a named range of blocks out of a group's free space, and move every count

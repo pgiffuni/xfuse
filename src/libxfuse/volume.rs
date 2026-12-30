@@ -103,25 +103,14 @@ use super::{
     dir3_sf::{ShortformDirectory, SF_OFFSET_STEP},
     dir_store,
     error::{no_entry, FsError, FsResult},
+    filemap::FileMap,
     inode::RawDinode,
     sb::Sb,
     log::{XlogRecHeader, XLOG_HEADER_MAGIC_NUM},
     transaction::{CommitMode, Transaction, TransactionContext},
 };
 use crate::libxfuse::{
-    alloc::free_space::FreeRun,
-    bmbt_rec::BmbtRec,
-    btree::{
-        BmbtInteriorBlock,
-        BmbtKey,
-        BmbtLeafBlock,
-        BmbtLeafRecord,
-        BmdrBlock,
-        Btree,
-        BtreeLblockHdr,
-        BtreeRoot,
-        BMBT_NULL_PTR,
-    },
+    btree::{BmdrBlock, Btree, BtreeRoot},
     delayed_alloc::{DelayedAlloc, GlobalReservation},
 };
 
@@ -161,8 +150,11 @@ struct OpenInode {
     /// Delayed allocation state for this inode.
     delayed:       DelayedAlloc,
     /// Raw write data staged for delayed allocation, stored as (file offset, bytes).
-    /// These are written through `write_extending` at flush time.
+    /// These are written through `write_blocks` at flush time.
     staged_writes: Vec<(u64, Vec<u8>)>,
+    /// Blocks reserved for the staged writes, to be given back when they are
+    /// written or dropped.
+    reserved:      u64,
 }
 
 /// An open file, as FUSE sees it.
@@ -236,6 +228,37 @@ pub struct Volume {
 }
 
 /// Free the blocks named by the extent list in an inode's data fork.
+/// Zero the bytes `[from, to)` of a file wherever they are stored.  Holes and
+/// preallocated blocks read as zeroes already.
+fn zero_range(
+    tx: &mut Transaction<'_>,
+    sb: &Sb,
+    map: &FileMap,
+    from: u64,
+    to: u64,
+) -> FsResult<()> {
+    let bs = u64::from(sb.sb_blocksize);
+    let zeroes = vec![0u8; bs as usize];
+    if from >= to {
+        return Ok(());
+    }
+    for m in map.mapped(from / bs, to.div_ceil(bs)) {
+        if m.unwritten {
+            continue;
+        }
+        for i in 0..m.count {
+            let start = (m.startoff + i) * bs;
+            let a = from.max(start);
+            let b = to.min(start + bs);
+            if a < b {
+                let at = sb.fsb_to_offset(m.fsb + i) + (a - start);
+                tx.write_data(at, &zeroes[..(b - a) as usize])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn free_core_extents(tx: &mut Transaction<'_>, sb: &Sb, raw: &RawDinode) -> FsResult<()> {
     for rec in raw.core_extents().into_iter().flatten() {
         if rec.br_blockcount == 0 {
@@ -348,6 +371,7 @@ impl Volume {
                 count:         1,
                 delayed:       DelayedAlloc::new(),
                 staged_writes: Vec::new(),
+                reserved:      0,
             },
         );
 
@@ -561,6 +585,7 @@ impl State {
                     count: 1,
                     delayed: DelayedAlloc::new(),
                     staged_writes: Vec::new(),
+                    reserved: 0,
                 }
             })
     }
@@ -589,7 +614,7 @@ impl State {
     ///
     /// This is the C3 flush path: coalesce adjacent staged writes, allocate
     /// blocks for the coalesced ranges, write data, update the extent map, and
-    /// commit — reusing the existing [`write_extending`](Self::write_extending)
+    /// commit — reusing the existing [`write_blocks`](Self::write_blocks)
     /// implementation for each coalesced write.
     ///
     /// Called from [`flush`](Filesystem::flush), [`fsync`](Filesystem::fsync),
@@ -606,7 +631,7 @@ impl State {
         }
 
         // Take the staged writes out of the inode so we can borrow `self`
-        // mutably for write_extending.
+        // mutably for write_blocks.
         let mut staged_writes: Vec<(u64, Vec<u8>)> = {
             let oi = self
                 .open_files
@@ -614,13 +639,6 @@ impl State {
                 .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
             std::mem::take(&mut oi.staged_writes)
         };
-
-        // Count reserved blocks before flushing so we can release them after.
-        let reserved = self
-            .open_files
-            .get(&ino)
-            .map(|oi| oi.delayed.dirty_block_count())
-            .unwrap_or(0);
 
         // C3: Coalesce adjacent staged writes so that sequential writes
         // produce a single extent and a single transaction, reducing
@@ -638,15 +656,14 @@ impl State {
         }
 
         // Process each coalesced write through the existing extending write path.
-        // write_extending reads the in-memory inode, allocates blocks, writes
+        // write_blocks reads the in-memory inode, allocates blocks, writes
         // data, updates extents, and commits — refreshing the inode cache on
         // success.
         let mut errors: Vec<FsError> = Vec::new();
-        let mut total_written = 0u32;
         for (offset, data) in coalesced {
             let end = offset + data.len() as u64;
-            match self.write_extending(ino, offset, end, &data) {
-                Ok(n) => total_written += n,
+            match self.write_blocks(ino, offset, &data) {
+                Ok(()) => (),
                 Err(e) => {
                     warn!("inode {ino}: flushing staged write at {offset}..{end} failed: {e}");
                     errors.push(e);
@@ -655,10 +672,12 @@ impl State {
         }
 
         // Release the global reservation for the blocks that were staged.
-        // At flush time, `allocate` inside write_extending has decremented
+        // At flush time, `allocate` inside write_blocks has decremented
         // sb_fdblocks, so the global counter is restored by releasing the
         // reservation that was made during staging.
-        self.reserved_blocks.release(reserved);
+        if let Some(oi) = self.open_files.get_mut(&ino) {
+            self.reserved_blocks.release(std::mem::take(&mut oi.reserved));
+        }
 
         // Clear the delayed allocation state.
         if let Some(oi) = self.open_files.get_mut(&ino) {
@@ -668,7 +687,6 @@ impl State {
         if !errors.is_empty() {
             return Err(errors.into_iter().next().expect("errors is non-empty"));
         }
-        let _ = total_written;
         Ok(())
     }
 
@@ -697,6 +715,7 @@ impl State {
         }
         if let Some(oi) = self.open_files.get_mut(&ino) {
             oi.staged_writes.clear();
+            self.reserved_blocks.release(std::mem::take(&mut oi.reserved));
         }
         if let Err(e) = self.reclaim(ino) {
             warn!("inode {ino}: freeing it failed: {e}");
@@ -711,7 +730,11 @@ impl State {
         let mut tx = self.begin();
         let bytes = tx.read_bytes(at, sb.inode_size())?;
         let mut raw = RawDinode::from_bytes(bytes)?;
-        free_core_extents(&mut tx, &sb, &raw)?;
+        if matches!(raw.mode() & libc::S_IFMT as u16, t if t == libc::S_IFREG as u16) {
+            FileMap::load(&mut tx, &raw, xfs_ino)?.free_all(&mut tx, &sb)?;
+        } else {
+            free_core_extents(&mut tx, &sb, &raw)?;
+        }
         crate::libxfuse::alloc::allocator::free_ino(&mut tx, &sb, xfs_ino)?;
         raw.set_format(0);
         raw.set_size(0);
@@ -751,73 +774,70 @@ impl State {
         Err(FsError::corrupt("directory parents form a loop"))
     }
 
-    /// Every extent of a file's data fork, unwritten ones included.
-    fn data_extents(&mut self, ino: u64) -> FsResult<Vec<BmbtRec>> {
+    /// Change a regular file's blocks, data and size in one transaction.
+    ///
+    /// `change` gets the inode, its size and its block map.  The map is stored
+    /// if it was modified, then the inode with new times.
+    fn change_file<F>(&mut self, ino: u64, change: F) -> FsResult<()>
+    where
+        F: FnOnce(
+            &mut Transaction<'_>,
+            &Sb,
+            &mut RawDinode,
+            &mut FileMap,
+            u32,
+        ) -> FsResult<()>,
+    {
         let sb = self.sb;
         let xfs_ino = self.xfs_ino(ino);
         let at = sb.inode_offset(xfs_ino);
         let mut tx = self.begin();
-        let raw = tx
-            .read_bytes(at, sb.inode_size())
-            .and_then(RawDinode::from_bytes);
-        tx.abort();
-        let raw = raw?;
-        if raw.format() != XfsDinodeFmt::Btree as u8 {
-            return Ok(raw.core_extents().unwrap_or_default());
+        let mut raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?)?;
+        let mut map = FileMap::load(&mut tx, &raw, xfs_ino)?;
+        change(
+            &mut tx,
+            &sb,
+            &mut raw,
+            &mut map,
+            sb.locate_ino(xfs_ino).agno,
+        )?;
+        if map.is_modified() {
+            map.store(&mut tx, &sb, &mut raw, xfs_ino)?;
         }
-        let mut root = raw.data_btree_root()?;
-        root.set_owner(xfs_ino);
-        let (bmx, _) = root.all_extents(self.device.by_ref())?;
-        Ok(bmx.extents().to_vec())
+        let now = std::time::SystemTime::now();
+        raw.set_mtime(now);
+        raw.set_ctime(now);
+        raw.finalise();
+        tx.write_bytes(at, raw.as_bytes())?;
+        tx.commit()?;
+        // The cached inode is now behind the image.
+        self.refresh_inode(ino);
+        Ok(())
     }
 
-    /// Make any unwritten extent touching file blocks `[first, last)` an
-    /// ordinary one, zeroing all of it, so that data written there is read back.
-    fn convert_unwritten(&mut self, ino: u64, first: u64, last: u64) -> FsResult<()> {
-        let touches = |e: &BmbtRec| {
-            e.br_flag && e.br_startoff < last && first < e.br_startoff + e.br_blockcount
-        };
-        let mut extents = self.data_extents(ino)?;
-        if !extents.iter().any(touches) {
-            return Ok(());
-        }
-        let sb = self.sb;
-        let blocksize = u64::from(sb.sb_blocksize);
-        let at = sb.inode_offset(self.xfs_ino(ino));
-        let mut tx = self.begin();
-        let mut raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?)?;
-        if raw.format() != XfsDinodeFmt::Extents as u8 {
-            return Err(FsError::unsupported(
-                "writing into preallocated space of a file mapped by a b-tree",
-            ));
-        }
-        let zeroes = vec![0u8; blocksize as usize];
-        for e in extents.iter_mut().filter(|e| touches(e)) {
-            for i in 0..e.br_blockcount {
-                tx.write_data(sb.fsb_to_offset(e.br_startblock + i), &zeroes)?;
+    /// Write `data` at `offset`, allocating whatever the range lacks and
+    /// growing the file if it ends past it.
+    fn write_blocks(&mut self, ino: u64, offset: u64, data: &[u8]) -> FsResult<()> {
+        let end = offset + data.len() as u64;
+        self.change_file(ino, |tx, sb, raw, map, agno| {
+            let bs = u64::from(sb.sb_blocksize);
+            let size = u64::try_from(raw.size()).map_err(FsError::from)?;
+            if end > size {
+                // Whatever lay past the old end becomes part of the file.
+                zero_range(tx, sb, map, size, offset)?;
+                raw.set_size(end as i64);
             }
-            e.br_flag = false;
-        }
-        raw.set_core_extents(&extents)?;
-        raw.finalise();
-        tx.write_bytes(at, raw.as_bytes())?;
-        tx.commit()?;
-        self.refresh_inode(ino);
-        Ok(())
-    }
-
-    /// Move the end of a file up to `size` over blocks it already owns.
-    fn grow_into_allocation(&mut self, ino: u64, size: u64) -> FsResult<()> {
-        let sb = self.sb;
-        let at = sb.inode_offset(self.xfs_ino(ino));
-        let mut tx = self.begin();
-        let mut raw = RawDinode::from_bytes(tx.read_bytes(at, sb.inode_size())?)?;
-        raw.set_size(size as i64);
-        raw.finalise();
-        tx.write_bytes(at, raw.as_bytes())?;
-        tx.commit()?;
-        self.refresh_inode(ino);
-        Ok(())
+            let (first, last) = (offset / bs, end.div_ceil(bs));
+            map.set_written(tx, sb, first, last)?;
+            map.allocate(tx, sb, agno, first, last, false)?;
+            for m in map.mapped(first, last) {
+                let from = offset.max(m.startoff * bs);
+                let to = end.min((m.startoff + m.count) * bs);
+                let at = sb.fsb_to_offset(m.fsb) + (from - m.startoff * bs);
+                tx.write_data(at, &data[(from - offset) as usize..(to - offset) as usize])?;
+            }
+            Ok(())
+        })
     }
 
     /// Begin a transaction on the data device.
@@ -864,541 +884,6 @@ impl State {
         } else {
             xfs_ino
         }
-    }
-
-    /// Overwrite part of an existing file.
-    ///
-    /// Only bytes that are already inside a written extent of the file may be
-    /// written.  Anything else -- past the end of the file, into a hole, into
-    /// a preallocated-but-unwritten extent, into a directory -- is refused,
-    /// because answering those needs an allocator, and guessing at one would
-    /// mean writing blocks that belong to nobody.
-    ///
-    /// The whole range is checked before any of it is written, so a write that
-    /// is refused leaves the file exactly as it was.
-    /// Write past the end of a file, making the file big enough to hold it.
-    ///
-    /// Four things have to happen, and they all have to happen in one
-    /// transaction, because a file whose size says it has blocks its extents do
-    /// not list is a file that will hand the same block out twice:
-    ///
-    /// 1. Blocks are allocated.  Only the ones the write needs: the file's
-    ///    existing blocks, and any hole between the old end and the write, stay
-    ///    unallocated, which is what makes the gap read as zeroes rather than
-    ///    as whatever those blocks used to hold.
-    /// 2. The new blocks are recorded as an extent.  The allocation starts at
-    ///    the first block *after* the old end when the write is contiguous with
-    ///    it, so the extent joins the last one the file already has rather
-    ///    than overlapping it.
-    /// 3. The part of the first new block that is between the old end and the
-    ///    write is zeroed, which only matters when there is a gap.
-    /// 4. The size becomes the end of the write, and the times move.
-    ///
-    /// The allocation is lined up on a file system block: a write that starts
-    /// part way into a block still has to leave the rest of that block alone,
-    /// and the transaction's writes are read-modify-write, so it does.
-    fn write_extending(&mut self, ino: u64, offset: u64, end: u64, data: &[u8]) -> FsResult<u32> {
-        use crate::libxfuse::alloc::allocator::allocate_from;
-
-        // Everything needed from the superblock is taken before the
-        // transaction starts, which borrows the volume.
-        let sb = self.sb;
-        let blocksize = u64::from(sb.sb_blocksize);
-        let size = {
-            let oi = self
-                .open_files
-                .get_mut(&ino)
-                .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
-            let size = u64::try_from(oi.dinode.fsize()).map_err(FsError::from)?;
-            if !matches!(
-                oi.dinode.di_core.di_format,
-                XfsDinodeFmt::Extents | XfsDinodeFmt::Btree
-            ) {
-                return Err(FsError::unsupported(format!(
-                    "growing a file whose data fork is in format {:?}",
-                    oi.dinode.di_core.di_format
-                )));
-            }
-            size
-        };
-
-        // Blocks may already be preallocated past the end.  Those are written in
-        // place; allocating over them would give the file two extents for them.
-        let old_end = size.div_ceil(blocksize);
-        let from = old_end.max(offset / blocksize);
-        let preallocated = self
-            .data_extents(ino)?
-            .into_iter()
-            .filter(|e| {
-                e.br_startoff < end.div_ceil(blocksize) && e.br_startoff + e.br_blockcount > from
-            })
-            .min_by_key(|e| e.br_startoff);
-        if let Some(e) = preallocated {
-            let start = e.br_startoff.max(old_end) * blocksize;
-            if offset < start && start > old_end * blocksize {
-                // Allocate up to the preallocation, then continue into it.
-                let n = (start - offset) as usize;
-                self.write_extending(ino, offset, start, &data[..n])?;
-                self.write_extending(ino, start, end, &data[n..])?;
-            } else {
-                let stop = end.min((e.br_startoff + e.br_blockcount) * blocksize);
-                let n = (stop - offset) as usize;
-                self.grow_into_allocation(ino, stop)?;
-                self.write_data(ino, offset, &data[..n])?;
-                if stop < end {
-                    self.write_extending(ino, stop, end, &data[n..])?;
-                }
-            }
-            return Ok(data.len() as u32);
-        }
-        // The block the write starts in may itself be unwritten.
-        self.convert_unwritten(ino, offset / blocksize, offset / blocksize + 1)?;
-
-        // The blocks the write needs.  The file already owns the blocks below
-        // its end, and a gap above it stays unallocated, which is what makes the
-        // gap read as zeroes rather than as whatever those blocks used to hold.
-        let old_last = size.div_ceil(blocksize);
-        let write_first = offset / blocksize;
-        let last_needed = end.div_ceil(blocksize);
-        let first_new = write_first.max(old_last);
-        let needed = last_needed - first_new;
-
-        // The block the write starts in, which the file already has when the
-        // write is appended to or overwrites its tail.  The part of the write
-        // that falls in it goes to the block the file's extents point at, and
-        // the rest goes to what is allocated below.
-        let first_fsb = if write_first < old_last {
-            let file = self
-                .open_files
-                .get_mut(&ino)
-                .ok_or_else(|| no_entry(b"an inode"))?
-                .dinode
-                .get_file()
-                .map_err(FsError::from)?;
-            let (Some(fsb), _) = file
-                .lookup(self.device.by_ref(), &sb, write_first, false)
-                .map_err(FsError::from)?
-            else {
-                return Err(FsError::Corrupt {
-                    what: format!("a block inside the file at {write_first} has no extent"),
-                });
-            };
-            Some(fsb)
-        } else {
-            None
-        };
-
-        let xfs_ino = self.xfs_ino(ino);
-        let inode_offset = sb.inode_offset(xfs_ino);
-        let inode_size = sb.inode_size();
-        // A file whose extents are already in a tree is read out of it here,
-        // **before** the transaction starts, because the walk needs a reader and
-        // the transaction holds the only mutable one.  Nothing it reads can change
-        // underneath it: it is image content, and this transaction writes none of
-        // it until the walk has finished.
-        let tree: Option<(Vec<BmbtRec>, Vec<u64>, u64)> = {
-            let mut peek = vec![0u8; inode_size];
-            self.device
-                .device()
-                .read_at(&mut peek, inode_offset)
-                .map_err(|e| FsError::Corrupt {
-                    what: format!("reading inode {xfs_ino} to look at its data fork: {e}"),
-                })?;
-            let probe = RawDinode::from_bytes(peek)?;
-            if probe.format() != 3 {
-                None
-            } else {
-                let mut root = probe.data_btree_root()?;
-                root.set_owner(xfs_ino);
-                let (bmx, blocks) = root.all_extents(self.device.by_ref())?;
-                let ptr = *root.ptrs.first().ok_or_else(|| {
-                    FsError::corrupt("a data fork's b-tree root points at nothing")
-                })?;
-                Some((bmx.extents().to_vec(), blocks, ptr))
-            }
-        };
-
-        let now = std::time::SystemTime::now();
-
-        // A file grows where it is, so the groups are tried from the one its
-        // last block is in, and then round upwards.
-        let mut agno = 0;
-        if let Some(fsb) = first_fsb {
-            agno = (fsb >> sb.sb_agblklog) as u32;
-        } else if size > 0 {
-            let file = self
-                .open_files
-                .get_mut(&ino)
-                .ok_or_else(|| no_entry(b"an inode"))?
-                .dinode
-                .get_file()
-                .map_err(FsError::from)?;
-            let (Some(fsb), _) = file
-                .lookup(self.device.by_ref(), &sb, (size - 1) / blocksize, false)
-                .map_err(FsError::from)?
-            else {
-                return Err(FsError::Corrupt {
-                    what: "the block at the end of a file has no extent".into(),
-                });
-            };
-            agno = (fsb >> sb.sb_agblklog) as u32;
-        }
-        agno = agno.min(sb.agcount().saturating_sub(1));
-
-        debug!(
-            "extending ino {ino}: size {size} offset {offset} end {end} blocksize {blocksize} \
-             first_new {first_new} needed {needed} into_old {}",
-            first_fsb
-                .map(|_| (first_new * blocksize - offset) as usize)
-                .unwrap_or(0)
-        );
-        let mut tx = self.begin();
-        let mut run = None;
-        let mut image_offset = None;
-        if needed > 0 {
-            let (group, got) = allocate_from(&mut tx, &sb, agno, needed as u32)?;
-            agno = group;
-            run = Some(got);
-            // The gap between the old end and the write, inside the first new
-            // block, is not part of the file and has to read as zeroes.  A block
-            // that has just been allocated holds whatever it held before.
-            let block_start = first_new * blocksize;
-            let gap_from = size.max(block_start);
-            if gap_from < offset {
-                let at = sb.fsb_to_offset(sb.ag_block_to_fsb(agno, run.expect("just allocated").start))
-                    + (gap_from - block_start);
-                tx.write_bytes(at, &vec![0u8; (offset - gap_from) as usize])?;
-            }
-            let run = run.expect("just allocated");
-            // The allocator's blocks are numbered within the group it was asked
-            // about, while a file's extents name blocks in the whole image.  A
-            // group-relative number used as an absolute one points at the right
-            // block in the *wrong group*, and the file then reads back what that
-            // group had there.
-            let fsb = sb.ag_block_to_fsb(agno, run.start);
-            let base = sb.fsb_to_offset(fsb);
-            image_offset = Some(base);
-            // A block that has just been given to a file holds whatever it
-            // held before -- here, part of a superblock -- and a file must never
-            // read back a former directory's contents.  The write below fills
-            // the bytes the caller actually wrote; the rest, including the gap a
-            // sparse write leaves, has to be zero, and the kernel sends only the
-            // bytes that were written, so the file system is the only thing that
-            // can do it.
-            for i in 0..run.len as u64 {
-                tx.write_data(base + i * blocksize, &vec![0u8; blocksize as usize])?;
-            }
-        }
-
-        // The data.  The part that lands in the block the file already has goes
-        // there, and the rest goes to the blocks that were just allocated.  The
-        // transaction writes read-modify-write, so whatever else is in that
-        // first block is left alone.
-        let into_old = first_fsb
-            .map(|_| (first_new * blocksize - offset) as usize)
-            .unwrap_or(0);
-        let into_old = into_old.min(data.len());
-        if into_old > 0 {
-            let fsb = first_fsb.expect("the old block, when part of the write is in it");
-            let at = sb.fsb_to_offset(fsb) + (offset % blocksize);
-            tx.write_data(at, &data[..into_old])?;
-        }
-        if let Some(image_offset) = image_offset {
-            tx.write_data(
-                image_offset + (offset + into_old as u64 - first_new * blocksize),
-                &data[into_old..],
-            )?;
-        }
-
-        // The extent, then the size and the times, and then all of it becomes
-        // real: the file's size, its extents and the groups' free space have to
-        // move together or the file system is describing two different things.
-        let mut raw = RawDinode::from_bytes(tx.read_bytes(inode_offset, inode_size)?)?;
-        if let Some(run) = run {
-            // The extent names two spaces: the file blocks it covers, and the
-            // image blocks they live at.
-            let fsb = sb.ag_block_to_fsb(agno, run.start);
-            // How many blocks the file's data occupies, and how many of them are
-            // tree nodes.  Both are counted **before** the fork changes shape,
-            // because after a conversion `core_extents` is nothing and a count
-            // taken then would be zero -- which is what `xfs_repair` calls
-            // `bad nblocks`.
-            let data_blocks: u64;
-            let mut nodes = 0u64;
-
-            // A file already in a tree: the new extent goes into the leaf the root
-            // points at, which is rewritten in place.  The root's shape does not
-            // change -- still one key, one pointer -- because there is still one
-            // leaf.  A second leaf would need an interior node, and refusing that
-            // is honest where silently building a root that names a block nothing
-            // wrote is not.
-            if let Some((existing, blocks, _)) = tree {
-                let mut all = existing;
-                all.push(BmbtRec {
-                    br_startoff:   first_new,
-                    br_startblock: fsb,
-                    br_blockcount: u64::from(run.len),
-                    br_flag:       false,
-                });
-                all.sort_by_key(|r| r.br_startoff);
-                // How the list is spread over leaves.  One leaf holds `room`; a
-                // list that will not fit one is **split in two** and the root grows
-                // a second key and pointer, because that is the whole of what an
-                // interior node over leaves is.  A third leaf would need a real
-                // interior *block*, and a tree deep enough to need one is refused.
-                let room = BmbtLeafBlock::max_records(sb.sb_blocksize as usize, sb.has_crc());
-                let mut leaves: Vec<Vec<BmbtRec>> = Vec::new();
-                if all.len() <= room {
-                    leaves.push(all.clone());
-                } else {
-                    let max_leaves =
-                        BmbtInteriorBlock::max_children(sb.sb_blocksize as usize, sb.has_crc());
-                    let needed = all.len().div_ceil(room);
-                    if needed > max_leaves {
-                        return Err(FsError::fork_full(format!(
-                            "a file's b-tree needs {} leaves and one interior node of {} blocks \
-                             holds {}",
-                            needed, sb.sb_blocksize, max_leaves
-                        )));
-                    }
-                    // Spread evenly rather than filling each leaf and letting the
-                    // last one hold the remainder: a leaf with a parent may not be
-                    // less than half full, and the remainder is exactly what ends
-                    // up below that.  `xfs_repair` names the failure -- "bad # of
-                    // bmap records (7, min - 15, max - 30)" -- and then calls the
-                    // whole fork bad.
-                    let n = BmbtLeafBlock::leaves_for(
-                        all.len(),
-                        sb.sb_blocksize as usize,
-                        sb.has_crc(),
-                    )
-                    .ok_or_else(|| {
-                        FsError::fork_full(format!(
-                            "{} extents cannot be divided among leaves of {} blocks legally",
-                            all.len(),
-                            sb.sb_blocksize
-                        ))
-                    })?;
-                    let per = all.len().div_ceil(n);
-                    for chunk in all.chunks(per) {
-                        leaves.push(chunk.to_vec());
-                    }
-                }
-
-                // The blocks the leaves live in: the one the root already named,
-                // then one more per additional leaf.  Allocated before they are
-                // written, because a block that is charged for and never written is
-                // the state `xfs_repair` calls a node that belongs to no tree.
-                let mut leaf_fsb: Vec<u64> = vec![blocks[0]];
-                while leaf_fsb.len() < leaves.len() {
-                    let (group, run) = allocate_from(&mut tx, &sb, agno, 1)?;
-                    leaf_fsb.push(sb.ag_block_to_fsb(group, run.start));
-                }
-
-                // The chain, so a reader walking siblings finds the leaves in
-                // order.  Nulls on the outside, the neighbours inside.
-                for (i, recs) in leaves.iter().enumerate() {
-                    let leftsib = if i == 0 {
-                        BMBT_NULL_PTR
-                    } else {
-                        leaf_fsb[i - 1]
-                    };
-                    let rightsib = if i + 1 == leaves.len() {
-                        BMBT_NULL_PTR
-                    } else {
-                        leaf_fsb[i + 1]
-                    };
-                    let leaf = BmbtLeafBlock {
-                        level:   0,
-                        records: recs.iter().map(BmbtLeafRecord::from_extent).collect(),
-                    };
-                    let at = sb.fsb_to_offset(leaf_fsb[i]);
-                    let block = if sb.has_crc() {
-                        leaf.to_bytes(
-                            &BtreeLblockHdr {
-                                blkno: leaf_fsb[i],
-                                lsn: 0,
-                                leftsib,
-                                rightsib,
-                                owner: xfs_ino,
-                                uuid: sb.uuid(),
-                            },
-                            sb.sb_blocksize as usize,
-                        )
-                    } else {
-                        leaf.to_bytes_v4(leftsib, rightsib, sb.sb_blocksize as usize)
-                    };
-                    tx.write_bytes(at, &block)?;
-                }
-
-                // The root, and the level it sits at.
-                //
-                // One or two leaves live in the fork itself: the root names them
-                // directly.  A third needs somewhere to put the list of children,
-                // which is an interior **block** -- allocated, written, and named by
-                // a root that then has one key and one pointer again.  The level is
-                // what tells a reader which: 1 for leaves straight under the fork,
-                // 2 for leaves under an interior block.
-                let mut root = raw.data_btree_root()?;
-                root.set_owner(xfs_ino);
-                if leaves.len() <= 2 {
-                    root.ptrs = leaf_fsb.clone();
-                    root.keys = leaves
-                        .iter()
-                        .map(|l| BmbtKey {
-                            br_startoff: l[0].br_startoff,
-                        })
-                        .collect();
-                    root.bmdr.bb_level = 1;
-                    root.bmdr.bb_numrecs = leaves.len() as u16;
-                    raw.set_data_btree_root(&root)?;
-                    nodes = leaf_fsb.len() as u64;
-                } else {
-                    let (group, run) = allocate_from(&mut tx, &sb, agno, 1)?;
-                    let interior_fsb = sb.ag_block_to_fsb(group, run.start);
-                    let node = BmbtInteriorBlock {
-                        level: 1,
-                        keys:  leaves
-                            .iter()
-                            .map(|l| BmbtKey {
-                                br_startoff: l[0].br_startoff,
-                            })
-                            .collect(),
-                        ptrs:  leaf_fsb.clone(),
-                    };
-                    let block = if sb.has_crc() {
-                        node.to_bytes(
-                            &BtreeLblockHdr::for_single_leaf(interior_fsb, xfs_ino, sb.uuid()),
-                            sb.sb_blocksize as usize,
-                        )
-                    } else {
-                        node.to_bytes_v4(BMBT_NULL_PTR, BMBT_NULL_PTR, sb.sb_blocksize as usize)
-                    };
-                    tx.write_bytes(sb.fsb_to_offset(interior_fsb), &block)?;
-
-                    root.ptrs = vec![interior_fsb];
-                    root.keys = vec![BmbtKey {
-                        br_startoff: leaves[0][0].br_startoff,
-                    }];
-                    root.bmdr.bb_level = 2;
-                    root.bmdr.bb_numrecs = 1;
-                    raw.set_data_btree_root(&root)?;
-                    nodes = leaf_fsb.len() as u64 + 1;
-                }
-
-                data_blocks = all.iter().map(|r| r.br_blockcount).sum();
-                // `di_nextents` is the file's **total** extent count, not the
-                // records in the fork, so it has to follow a conversion and keep
-                // following it.  Leaving it at the count the fork held when it
-                // converted is what `xfs_repair` calls `bad nextents`.
-                raw.set_nextents(all.len() as u64);
-                raw.set_size(end as i64);
-                raw.set_mtime(now);
-                raw.set_ctime(now);
-                raw.set_nblocks(data_blocks + nodes);
-                raw.finalise();
-                tx.write_bytes(inode_offset, raw.as_bytes())?;
-                tx.commit()?;
-                self.refresh_inode(ino);
-                return Ok(data.len() as u32);
-            }
-
-            match raw.add_extent(first_new, fsb, run.len) {
-                Ok(()) => {
-                    data_blocks = raw
-                        .core_extents()
-                        .map(|e| e.iter().map(|r| r.br_blockcount).sum())
-                        .unwrap_or(0);
-                }
-                // The inode's own fork is full, which is not the group running out
-                // and not something a retry fixes.  The format's answer is to turn
-                // the fork into a B+tree, which needs a block for the records and
-                // a root in the inode.
-                Err(FsError::ForkFull { .. }) => {
-                    let all = {
-                        let mut e = raw.core_extents().ok_or_else(|| {
-                            FsError::corrupt("a data fork reported itself full and cannot be read")
-                        })?;
-                        e.push(BmbtRec {
-                            br_startoff:   first_new,
-                            br_startblock: fsb,
-                            br_blockcount: u64::from(run.len),
-                            br_flag:       false,
-                        });
-                        e.sort_by_key(|r| r.br_startoff);
-                        e
-                    };
-                    data_blocks = all.iter().map(|r| r.br_blockcount).sum();
-                    nodes = 1;
-
-                    // A block for the records, taken from the group like any other.
-                    let (group, node) = allocate_from(&mut tx, &sb, agno, 1)?;
-                    let node_fsb = sb.ag_block_to_fsb(group, node.start);
-
-                    // A leaf that will not hold the list is refused here rather than discovered
-                    // as a write past the end of the block: the step after this is a second
-                    // leaf and an interior node, which is not built, and saying so is better
-                    // than a slice range.
-                    let room = BmbtLeafBlock::max_records(sb.sb_blocksize as usize, sb.has_crc());
-                    if all.len() > room {
-                        return Err(FsError::fork_full(format!(
-                            "a file's b-tree needs {} extents in one leaf and a block of {} holds \
-                             {}",
-                            all.len(),
-                            sb.sb_blocksize,
-                            room
-                        )));
-                    }
-                    let leaf = BmbtLeafBlock {
-                        level:   0,
-                        records: all.iter().map(BmbtLeafRecord::from_extent).collect(),
-                    };
-                    // A file system with checksums and one without have different
-                    // block headers, down to the magic, and a version 5 leaf
-                    // written into a version 4 file system is what `xfs_repair`
-                    // calls `bad magic` and then, further down, a bad data fork.
-                    let at = sb.fsb_to_offset(node_fsb);
-                    let block = if sb.has_crc() {
-                        let hdr = BtreeLblockHdr::for_single_leaf(node_fsb, xfs_ino, sb.uuid());
-                        leaf.to_bytes(&hdr, sb.sb_blocksize as usize)
-                    } else {
-                        leaf.to_bytes_v4(BMBT_NULL_PTR, BMBT_NULL_PTR, sb.sb_blocksize as usize)
-                    };
-                    tx.write_bytes(at, &block)?;
-
-                    raw.set_data_extents_as_tree(node_fsb, &all)?;
-                }
-                Err(e) => return Err(e),
-            }
-            // The file's own count of the blocks it occupies has to follow its
-            // extents, or every reader of the file system -- including
-            // xfs_repair -- will say the inode disagrees with its own data.
-            //
-            // It follows the *sum* of the extents' block counts and not the
-            // number of extents, so it has to be recomputed even when the new
-            // blocks were joined to an extent that was already there rather
-            // than added beside it.  A file grown at its end lands next to its
-            // own last block, and that is the ordinary case: the extent count
-            // does not move, 24 more blocks are covered, and an inode still
-            // carrying the old count is one `bad nblocks` away from being
-            // repairable.
-            // The file's block count is its data blocks **and** any node the tree
-            // it now lives in.  Counting only the data leaves a tree charged for
-            // nothing, which `xfs_repair` reports and which is how this code got
-            // three of its "the header was read before the work was done" bugs.
-            raw.set_nblocks(data_blocks + nodes);
-        }
-        raw.set_size(end as i64);
-        raw.set_mtime(now);
-        raw.set_ctime(now);
-        raw.finalise();
-        tx.write_bytes(inode_offset, raw.as_bytes())?;
-        tx.commit()?;
-
-        // The read side may be holding a copy of something that just changed, and
-        // the cached inode is now behind the image.
-        self.refresh_inode(ino);
-        Ok(data.len() as u32)
     }
 
     /// Add one entry to a **shortform** directory.
@@ -1502,162 +987,96 @@ impl State {
     /// `bad nblocks`, and an inode that still lists an extent whose blocks have
     /// been handed to something else is a file that reads another file's data.
     fn truncate(&mut self, ino: u64, new_size: u64) -> FsResult<u32> {
-        use crate::libxfuse::alloc::allocator::free_in_group;
         if !self.writable {
             return Err(FsError::read_only("truncate"));
         }
         // Flush any staged delayed-allocation writes before modifying metadata,
         // so the on-disk inode reflects all pending writes.
         self.flush_inode(ino)?;
-        let sb = self.sb;
-        let blocksize = u64::from(sb.sb_blocksize);
-        let inode_size = sb.inode_size();
-        let xfs_ino = self.xfs_ino(ino);
-        let inode_offset = sb.inode_offset(xfs_ino);
-        let size = {
-            let oi = self
-                .open_files
-                .get_mut(&ino)
-                .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
-            let dinode = &oi.dinode;
-            if !matches!(
-                dinode.di_core.di_format,
-                XfsDinodeFmt::Extents | XfsDinodeFmt::Btree
-            ) {
-                return Err(FsError::invalid(
-                    libc::ENOTSUP,
-                    format!(
-                        "truncating a file whose data fork is in format {:?}",
-                        dinode.di_core.di_format
-                    ),
-                ));
-            }
-            u64::try_from(oi.dinode.fsize()).map_err(FsError::from)?
-        };
-        // A file made longer reads as zeroes past its old end and occupies no
-        // blocks for the space it does not have: nothing to do but the size.
-        if new_size >= size {
-            let now = std::time::SystemTime::now();
-            let mut tx = self.begin();
-            let mut raw = RawDinode::from_bytes(tx.read_bytes(inode_offset, inode_size)?)?;
-            raw.set_size(new_size as i64);
-            raw.set_mtime(now);
-            raw.set_ctime(now);
-            raw.finalise();
-            tx.write_bytes(inode_offset, raw.as_bytes())?;
-            tx.commit()?;
-            self.refresh_inode(ino);
-            return Ok(0);
+        let format = self
+            .open_files
+            .get(&ino)
+            .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?
+            .dinode
+            .di_core
+            .di_format;
+        if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) {
+            return Err(FsError::invalid(
+                libc::ENOTSUP,
+                format!("truncating a file whose data fork is in format {format:?}"),
+            ));
         }
-        // A file whose extents are in a B+tree is read out of the tree here,
-        // **before** the transaction starts, because the walk needs a reader and
-        // the transaction holds the only mutable one.  Nothing it reads can change
-        // underneath it: it is all image content, and this transaction does not
-        // write any of it until the walk is finished.
-        let tree: Option<(Vec<crate::libxfuse::bmbt_rec::BmbtRec>, Vec<u64>)> = {
-            let mut peek = vec![0u8; inode_size];
-            self.device
-                .device()
-                .read_at(&mut peek, inode_offset)
-                .map_err(|e| FsError::Corrupt {
-                    what: format!("reading inode {xfs_ino} to look at its data fork: {e}"),
-                })?;
-            let probe = RawDinode::from_bytes(peek)?;
-            if probe.format() == 2 {
-                None
+        self.change_file(ino, |tx, sb, raw, map, _| {
+            let bs = u64::from(sb.sb_blocksize);
+            let size = u64::try_from(raw.size()).map_err(FsError::from)?;
+            if new_size < size {
+                map.remove(tx, sb, new_size.div_ceil(bs), u64::MAX)?;
+                zero_range(tx, sb, map, new_size, new_size.div_ceil(bs) * bs)?;
             } else {
-                let mut root = probe.data_btree_root()?;
-                root.set_owner(xfs_ino);
-                let (bmx, nodes) = root.all_extents(self.device.by_ref())?;
-                Some((bmx.extents().to_vec(), nodes))
+                // Longer: the new part is a hole, or zeroed blocks.
+                zero_range(tx, sb, map, size, new_size)?;
             }
-        };
-
-        let now = std::time::SystemTime::now();
-        let mut tx = self.begin();
-        let mut raw = RawDinode::from_bytes(tx.read_bytes(inode_offset, sb.inode_size())?)?;
-
-        // The last file block that still exists.  A file whose new size ends
-        // exactly on a block boundary has no last block, and `div_ceil` says so.
-        let last_block = new_size.div_ceil(blocksize);
-
-        // The extents above the new end go, and the blocks they named come back.
-        // `drop_extents_above` does the surgery and says which blocks that was,
-        // because the extent list's shape is not the caller's business.
-        //
-        // The two spaces an extent names are converted carefully: a file names
-        // image blocks and the allocator names blocks within a group, and a
-        // group-relative number used as an absolute one points at the right block
-        // in the *wrong group*.
-        //
-        // A file whose extents are in the inode is the easy case and the one that
-        // has always worked.  A file whose extents are in a B+tree is read out of
-        // the tree, cut the same way, and written **back into the inode**, which
-        // turns its fork back into an `extents` one.
-        //
-        // That direction is chosen deliberately rather than because it is easier.
-        // The alternative -- rewriting the tree with fewer leaves -- needs a
-        // writer this code does not have, and a tree left with the extents it no
-        // longer needs would keep a node charged for that names nothing.  Shrinking
-        // back to the inode is a transition XFS itself makes when the list fits,
-        // and it leaves nothing behind that a later reader cannot follow.
-        //
-        // If the survivors do **not* fit the fork, `set_core_extents` refuses, and
-        // that refusal is the honest answer: the file keeps its tree and its blocks
-        // rather than losing either to a list that cannot hold it.
-        let (nodes, freed): (Vec<u64>, Vec<(u64, u32)>) = match tree {
-            None => (Vec::new(), raw.drop_extents_above(last_block)?),
-            Some((extents, nodes)) => {
-                let (kept, freed) = RawDinode::split_extents_above(&extents, last_block);
-                raw.set_data_extents_from_tree(&kept)?;
-                (nodes, freed)
-            }
-        };
-        let mask = u64::from(1u32 << sb.sb_agblklog) - 1;
-        let freed: Vec<(u32, FreeRun)> = freed
-            .into_iter()
-            .map(|(fsb, len)| {
-                (
-                    (fsb >> sb.sb_agblklog) as u32,
-                    FreeRun {
-                        start: (fsb & mask) as u32,
-                        len,
-                    },
-                )
-            })
-            .collect();
-
-        for (ag, run) in freed {
-            free_in_group(&mut tx, &sb, ag, run)?;
-        }
-        // The tree's own blocks, one at a time, because a node is a single block
-        // and `free_in_group` is given a run.
-        //
-        // `agf_btreeblks` does not move: it counts the blocks held in a group's
-        // *free space* trees (the published XFS documentation (XFS Algorithms and Data Structures, and the XFS pages at docs.kernel.org): "of blocks held in AGF btrees"), and
-        // this is a file's b-map b-tree.  What moves is the file's own count,
-        // below, which counts a node like any other block the file uses -- and that
-        // is why giving these back and lowering `di_nblocks` are the same operation
-        // and have to happen in the same transaction.
-        for fsb in nodes {
-            let ag = (fsb >> sb.sb_agblklog) as u32;
-            let start = (fsb & mask) as u32;
-            free_in_group(&mut tx, &sb, ag, FreeRun { start, len: 1 })?;
-        }
-        let blocks: u64 = raw
-            .core_extents()
-            .map(|extents| extents.iter().map(|e| e.br_blockcount).sum())
-            .unwrap_or(0);
-        raw.set_nblocks(blocks);
-        raw.set_size(new_size as i64);
-        raw.set_mtime(now);
-        raw.set_ctime(now);
-        raw.finalise();
-        tx.write_bytes(inode_offset, raw.as_bytes())?;
-        tx.commit()?;
-
-        self.refresh_inode(ino);
+            raw.set_size(new_size as i64);
+            Ok(())
+        })?;
         Ok(0)
+    }
+
+    fn do_fallocate(&mut self, ino: u64, offset: u64, length: u64, mode: i32) -> FsResult<()> {
+        let refuse = |errno, what: &str| Err(FsError::invalid(errno, what.to_string()));
+        let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
+        let punch = mode & FALLOC_FL_PUNCH_HOLE != 0;
+        let zero = mode & FALLOC_FL_ZERO_RANGE != 0;
+        if mode &
+            (FALLOC_FL_COLLAPSE_RANGE |
+                FALLOC_FL_INSERT_RANGE |
+                FALLOC_FL_UNSHARE_RANGE |
+                FALLOC_FL_WRITE_ZEROES) !=
+            0
+        {
+            return refuse(libc::ENOTSUP, "an unsupported fallocate mode");
+        }
+        if punch && (!keep_size || zero) {
+            return refuse(libc::EINVAL, "punching a hole must keep the size and nothing else");
+        }
+        let oi = self
+            .open_files
+            .get(&ino)
+            .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
+        let format = oi.dinode.di_core.di_format;
+        if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) ||
+            oi.dinode.is_realtime()
+        {
+            return refuse(libc::ENOTSUP, "fallocate on this kind of file");
+        }
+        let end = offset
+            .checked_add(length)
+            .filter(|end| i64::try_from(*end).is_ok())
+            .ok_or_else(|| FsError::invalid(libc::EFBIG, "the range is too large"))?;
+        if length == 0 {
+            return Ok(());
+        }
+        self.change_file(ino, |tx, sb, raw, map, agno| {
+            let bs = u64::from(sb.sb_blocksize);
+            let size = u64::try_from(raw.size()).map_err(FsError::from)?;
+            if punch {
+                // Whole blocks are freed, the partial ones at the edges zeroed.
+                let first = offset.div_ceil(bs);
+                let last = end / bs;
+                if first < last {
+                    map.remove(tx, sb, first, last)?;
+                }
+                return zero_range(tx, sb, map, offset, end);
+            }
+            if !keep_size && end > size {
+                zero_range(tx, sb, map, size, end)?;
+                raw.set_size(end as i64);
+            }
+            if zero {
+                zero_range(tx, sb, map, offset, end)?;
+            }
+            map.allocate(tx, sb, agno, offset / bs, end.div_ceil(bs), true)
+        })
     }
 
     fn write_data(&mut self, ino: u64, offset: u64, data: &[u8]) -> FsResult<u32> {
@@ -1728,7 +1147,7 @@ impl State {
             //
             // With delayed allocation, the write is staged in memory: the data
             // is held in [`OpenInode::staged_writes`] and the file size is
-            // updated at flush time (not here), so that `write_extending`
+            // updated at flush time (not here), so that `write_blocks`
             // sees the *original* size when it computes how many blocks to
             // allocate.
 
@@ -1745,8 +1164,10 @@ impl State {
                 return Err(FsError::NoSpace);
             }
 
+            oi.reserved += needed;
+
             // Stage the raw write for the flush path.  The in-memory inode size
-            // is NOT updated here — write_extending will set it at commit time.
+            // is NOT updated here — write_blocks will set it at commit time.
             oi.staged_writes.push((offset, data.to_vec()));
 
             // Record the dirty range in DelayedAlloc for accounting.
@@ -1759,86 +1180,8 @@ impl State {
             return Ok(data.len() as u32);
         }
 
-        // Work out where every block of the write lands before writing any of
-        // it.  A range that straddles a hole is refused whole, because
-        // writing the part that happens to be mapped would leave the caller
-        // believing the whole write happened.
-        let blocksize = u64::from(self.sb.sb_blocksize);
-        self.convert_unwritten(ino, offset / blocksize, end.div_ceil(blocksize))?;
-        let oi = self
-            .open_files
-            .get_mut(&ino)
-            .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
-        let mut runs: Vec<(u64, u64, u64)> = Vec::new();
-        {
-            self.device.set_bufsize(self.sb.inode_size());
-            let file = oi.dinode.get_file().map_err(FsError::from)?;
-            let mut pos = offset;
-            while pos < end {
-                let dblock = pos / blocksize;
-                let within = pos % blocksize;
-                let n = std::cmp::min(blocksize - within, end - pos);
-                let (start, len) = file
-                    .lookup(self.device.by_ref(), &self.sb, dblock, false)
-                    .map_err(|errno| FsError::invalid(errno, "extent lookup failed"))?;
-                let start = start.ok_or_else(|| {
-                    FsError::invalid(
-                        libc::ENXIO,
-                        format!(
-                            "block {dblock} of the file is a hole; writing into a hole needs an \
-                             allocator"
-                        ),
-                    )
-                })?;
-                // The byte to write is `within` bytes into the block the
-                // logical block starts at.
-                let image_offset = self.sb.fsb_to_offset(start) + within;
-                match runs.last_mut() {
-                    // Keep a run going as long as the next piece of the write
-                    // is the very next byte of the image.
-                    Some(run) if run.0 + run.1 == image_offset && run.1 + n <= len * blocksize => {
-                        run.1 += n;
-                    }
-                    _ => runs.push((image_offset, n, len * blocksize)),
-                }
-                pos += n;
-            }
-        }
-
-        debug!(
-            "writing {len} bytes to inode {ino} at offset {offset}: {runs:?}",
-            len = data.len()
-        );
-
-        let inode_offset = self.sb.inode_offset(self.xfs_ino(ino));
-        let inode_size = self.sb.inode_size();
-        let now = std::time::SystemTime::now();
-        let mut tx = self.begin();
-        let mut written = 0u64;
-        for (at, len, _run) in runs {
-            let start = written as usize;
-            let end = start + len as usize;
-            tx.write_data(at, &data[start..end])?;
-            written += len;
-        }
-
-        // The inode records when the file was last written, and when its
-        // metadata last changed.  Both are now.
-        {
-            let raw = tx.read_bytes(inode_offset, inode_size)?;
-            let mut raw = RawDinode::from_bytes(raw)?;
-            raw.set_mtime(now);
-            raw.set_ctime(now);
-            raw.finalise();
-            tx.write_bytes(inode_offset, raw.as_bytes())?;
-        }
-        tx.commit()?;
-
-        // The read side may be holding a copy of a block that has just
-        // changed, and the cached inode holds timestamps that have just
-        // changed.  Both are replaced with what is now on the image.
-        self.refresh_inode(ino);
-        Ok(written as u32)
+        self.write_blocks(ino, offset, data)?;
+        Ok(data.len() as u32)
     }
 }
 
@@ -4413,576 +3756,12 @@ impl Filesystem for Volume {
             return;
         }
 
-        // Compute xfs_ino before borrowing self mutably via open_files.
-        let xfs_ino = s.xfs_ino(u64::from(ino));
-        let sb = s.sb;
-        let blocksize = u64::from(sb.sb_blocksize);
-        let inode_size = sb.inode_size();
-        let inode_offset = sb.inode_offset(xfs_ino);
-
-        let oi = match s.open_files.get_mut(&u64::from(ino)) {
-            Some(oi) => oi,
-            None => {
-                reply.error(Errno::ENOENT);
-                return;
-            }
-        };
-
-        // Without KEEP_SIZE, allocating past the end of the file grows it.
-        let end = offset.saturating_add(length);
-        let grow_to = (mode & FALLOC_FL_KEEP_SIZE == 0 && end > oi.dinode.fsize() as u64)
-            .then_some(end);
-
-        let dinode = &oi.dinode;
-        let format = dinode.di_core.di_format;
-        if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) {
-            reply.error(Errno::ENOTSUP);
-            return;
-        }
-
-        if dinode.is_realtime() {
-            reply.error(Errno::ENOTSUP);
-            return;
-        }
-
-        // Handle mutually exclusive modes
-        let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
-        let punch_hole = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
-        let zero_range = (mode & FALLOC_FL_ZERO_RANGE) != 0;
-        let collapse_range = (mode & FALLOC_FL_COLLAPSE_RANGE) != 0;
-        let insert_range = (mode & FALLOC_FL_INSERT_RANGE) != 0;
-        let unshare_range = (mode & FALLOC_FL_UNSHARE_RANGE) != 0;
-        let write_zeroes = (mode & FALLOC_FL_WRITE_ZEROES) != 0;
-
-        // Only KEEP_SIZE and PUNCH_HOLE are implemented
-        if collapse_range || insert_range || unshare_range || write_zeroes {
-            reply.error(Errno::ENOTSUP);
-            return;
-        }
-
-        // ZERO_RANGE requires KEEP_SIZE
-        if zero_range && !keep_size {
-            reply.error(Errno::EINVAL);
-            return;
-        }
-
-        // PUNCH_HOLE requires KEEP_SIZE (per Linux fallocate API) and cannot
-        // be combined with ZERO_RANGE
-        if punch_hole && (!keep_size || zero_range) {
-            reply.error(Errno::EINVAL);
-            return;
-        }
-
-        let end = offset.saturating_add(length);
-
-        // Convert byte offsets to file block offsets
-        let startoff = if grow_to.is_some() {
-            offset / blocksize
-        } else {
-            offset.div_ceil(blocksize)
-        };
-        let endoff = end.div_ceil(blocksize);
-
-        if punch_hole {
-            // Punch hole: free blocks in [offset, end)
-            // Read the inode first (before transaction)
-            let mut peek = vec![0u8; inode_size];
-            if let Err(e) = s.device.device().read_at(&mut peek, inode_offset) {
-                reply.error(Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO)));
-                return;
-            }
-
-            if dinode.di_core.di_format == XfsDinodeFmt::Btree {
-                let mut raw_inode = match RawDinode::from_bytes(peek) {
-                    Ok(ri) => ri,
-                    Err(e) => {
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                };
-
-                // Get the BtreeRoot from the inode
-                let btree_root_result = raw_inode.data_btree_root();
-                let mut btree_root = match btree_root_result {
-                    Ok(mut root) => {
-                        root.set_owner(xfs_ino);
-                        root
-                    }
-                    Err(e) => {
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                };
-
-                // Now start transaction and do the deletion
-                // Get device Arc before transaction to avoid borrow conflict
-                let device_arc = s.device.device();
-                let mut buf_reader = BlockReader::from_device(device_arc);
-                let mut tx = s.begin();
-
-                // Delete extents in range
-                let freed = match btree_root.delete_extents_in_range(
-                    &mut buf_reader,
-                    startoff,
-                    endoff,
-                    &sb,
-                    &mut tx,
-                ) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        tx.abort();
-                        reply.error(Errno::from_i32(e));
-                        return;
-                    }
-                };
-
-                // Free the blocks in the allocator
-                let mask = u64::from(1u32 << sb.sb_agblklog) - 1;
-                for (fsb, len) in freed {
-                    let ag = (fsb >> sb.sb_agblklog) as u32;
-                    let start = (fsb & mask) as u32;
-                    if let Err(e) = crate::libxfuse::alloc::allocator::free_in_group(
-                        &mut tx,
-                        &sb,
-                        ag,
-                        crate::libxfuse::alloc::free_space::FreeRun { start, len },
-                    ) {
-                        tx.abort();
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                }
-
-                // Update inode
-                // Recalculate blocks from the btree extent map (through tx to see uncommitted writes)
-                let (bmx, nodes) = match btree_root.all_extents_tx(&mut tx) {
-                    Ok(tuple) => tuple,
-                    Err(e) => {
-                        tx.abort();
-                        reply.error(Errno::from_i32(e));
-                        return;
-                    }
-                };
-                let data_blocks: u64 = bmx.extents().iter().map(|e| e.br_blockcount).sum();
-                raw_inode.set_nblocks(data_blocks + nodes.len() as u64);
-                raw_inode.set_nextents(bmx.extents().len() as u64);
-                raw_inode.set_mtime(std::time::SystemTime::now());
-                raw_inode.set_ctime(std::time::SystemTime::now());
-                raw_inode.finalise();
-
-                if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
-                    tx.abort();
-                    reply.error(e.to_errno());
-                    return;
-                }
-
-                if let Err(e) = tx.commit() {
-                    reply.error(e.to_errno());
-                    return;
-                }
-                s.refresh_inode(u64::from(ino));
-                reply.ok();
-            } else if dinode.di_core.di_format == XfsDinodeFmt::Extents {
-                // Extents format: punch hole by modifying extent list in inode
-                let mut raw_inode = match RawDinode::from_bytes(peek) {
-                    Ok(ri) => ri,
-                    Err(e) => {
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                };
-
-                // Get current extents
-                let extents = match raw_inode.core_extents() {
-                    Some(e) => e,
-                    None => {
-                        reply.error(Errno::from_i32(crate::libxfuse::ENOATTR));
-                        return;
-                    }
-                };
-
-                // Split extents at startoff and endoff
-                let (kept, freed) = RawDinode::split_extents_in_range(&extents, startoff, endoff);
-                if freed.is_empty() {
-                    reply.ok();
-                    return;
-                }
-
-                // Start transaction
-                let mut tx = s.begin();
-
-                // Free the blocks in the allocator
-                let mask = u64::from(1u32 << sb.sb_agblklog) - 1;
-                for (fsb, len) in &freed {
-                    let ag = (*fsb >> sb.sb_agblklog) as u32;
-                    let start = (*fsb & mask) as u32;
-                    if let Err(e) = crate::libxfuse::alloc::allocator::free_in_group(
-                        &mut tx,
-                        &sb,
-                        ag,
-                        crate::libxfuse::alloc::free_space::FreeRun { start, len: *len },
-                    ) {
-                        tx.abort();
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                }
-
-                // Write kept extents back to inode
-                if let Err(e) = raw_inode.set_core_extents(&kept) {
-                    tx.abort();
-                    reply.error(e.to_errno());
-                    return;
-                }
-
-                // Update accounting: nblocks reflects only kept data blocks.
-                let kept_blocks: u64 = kept.iter().map(|e| e.br_blockcount).sum();
-                raw_inode.set_nblocks(kept_blocks);
-                raw_inode.set_mtime(std::time::SystemTime::now());
-                raw_inode.set_ctime(std::time::SystemTime::now());
-                raw_inode.finalise();
-
-                if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
-                    tx.abort();
-                    reply.error(e.to_errno());
-                    return;
-                }
-
-                if let Err(e) = tx.commit() {
-                    reply.error(e.to_errno());
-                    return;
-                }
-                s.refresh_inode(u64::from(ino));
-                reply.ok();
-            } else {
-                reply.error(Errno::ENOTSUP);
-            }
-            return;
-        }
-
-        // Allocate blocks for [offset, end), growing the file unless KEEP_SIZE
-        // Read the inode first (before transaction)
-        let mut peek = vec![0u8; inode_size];
-        if let Err(e) = s.device.device().read_at(&mut peek, inode_offset) {
-            reply.error(Errno::from_i32(e.raw_os_error().unwrap_or(libc::EIO)));
-            return;
-        }
-
-        if dinode.di_core.di_format == XfsDinodeFmt::Btree {
-            let mut raw_inode = match RawDinode::from_bytes(peek) {
-                Ok(ri) => ri,
-                Err(e) => {
-                    reply.error(e.to_errno());
-                    return;
-                }
-            };
-
-            let btree_root_result = raw_inode.data_btree_root();
-            let mut btree_root = match btree_root_result {
-                Ok(mut root) => {
-                    root.set_owner(xfs_ino);
-                    root
-                }
-                Err(e) => {
-                    reply.error(e.to_errno());
-                    return;
-                }
-            };
-
-            let device_arc = s.device.device();
-            let mut buf_reader = BlockReader::from_device(device_arc);
-
-            // Now start transaction and do the allocation
-            let mut tx = s.begin();
-
-            // Allocate a chunk for each block in the range (simplified)
-            for fblock in startoff..endoff {
-                // Check if this block already exists
-                match btree_root.map_block(&mut buf_reader, fblock, false) {
-                    Ok((Some(_), _)) => continue, // Block already allocated
-                    Ok((None, _)) => {
-                        // Need to allocate - use the allocator
-                        // Allocate in the same AG as the file's inode
-                        let agno = sb.locate_ino(xfs_ino).agno;
-                        let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(
-                            &mut tx, &sb, agno, 1,
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tx.abort();
-                                reply.error(e.to_errno());
-                                return;
-                            }
-                        };
-                        // The group-relative block as a filesystem block number.
-                        let ag_base = u64::from(agno) << sb.sb_agblklog;
-                        let fsblock = ag_base + run.start as u64;
-
-                        // Nothing converts an unwritten extent on write, so blocks
-                        // inside the file must be zeroed, ordinary ones.
-                        if grow_to.is_some() {
-                            let zeroes = vec![0u8; blocksize as usize];
-                            if let Err(e) = tx.write_data(sb.fsb_to_offset(fsblock), &zeroes) {
-                                tx.abort();
-                                return reply.error(e.to_errno());
-                            }
-                        }
-
-                        // Create extent record
-                        let extent = crate::libxfuse::bmbt_rec::BmbtRec {
-                            br_startoff:   fblock,
-                            br_startblock: fsblock,
-                            br_blockcount: 1,
-                            br_flag:       grow_to.is_none(), // unwritten if past the end
-                        };
-
-                        // Insert into btree
-                        if let Err(e) =
-                            btree_root.insert_extent(&mut buf_reader, extent, &sb, &mut tx)
-                        {
-                            tx.abort();
-                            reply.error(Errno::from_i32(e));
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        tx.abort();
-                        reply.error(Errno::from_i32(e));
-                        return;
-                    }
-                }
-            }
-
-            // ZERO_RANGE: for each block, write zeros to disk
-            if zero_range {
-                let zero_buf = vec![0u8; sb.sb_blocksize as usize];
-                for fblock in startoff..endoff {
-                    match btree_root.map_block(&mut buf_reader, fblock, false) {
-                        Ok((Some(fsblock), _)) => {
-                            let offset = sb.fsb_to_offset(fsblock);
-                            if let Err(e) = tx.write_bytes(offset, &zero_buf) {
-                                tx.abort();
-                                reply.error(e.to_errno());
-                                return;
-                            }
-                        }
-                        Ok((None, _)) => continue,
-                        Err(e) => {
-                            tx.abort();
-                            reply.error(Errno::from_i32(e));
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Update inode
-            // Recalculate blocks from the btree extent map (through tx to see uncommitted writes)
-            let (bmx, nodes) = match btree_root.all_extents_tx(&mut tx) {
-                Ok(tuple) => tuple,
-                Err(e) => {
-                    tx.abort();
-                    reply.error(Errno::from_i32(e));
-                    return;
-                }
-            };
-            let data_blocks: u64 = bmx.extents().iter().map(|e| e.br_blockcount).sum();
-            raw_inode.set_nblocks(data_blocks + nodes.len() as u64);
-            raw_inode.set_nextents(bmx.extents().len() as u64);
-            raw_inode.set_mtime(std::time::SystemTime::now());
-            raw_inode.set_ctime(std::time::SystemTime::now());
-            if let Some(size) = grow_to {
-                raw_inode.set_size(size as i64);
-            }
-            raw_inode.finalise();
-
-            if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
-                tx.abort();
+        match s.do_fallocate(u64::from(ino), offset, length, mode) {
+            Ok(()) => reply.ok(),
+            Err(e) => {
+                warn!("inode {ino}: fallocate of {length} bytes at {offset} failed: {e}");
                 reply.error(e.to_errno());
-                return;
             }
-
-            if let Err(e) = tx.commit() {
-                reply.error(e.to_errno());
-                return;
-            }
-            s.refresh_inode(u64::from(ino));
-            reply.ok();
-        } else if dinode.di_core.di_format == XfsDinodeFmt::Extents {
-            // Extents format: allocate blocks by adding to extent list in inode
-            let mut raw_inode = match RawDinode::from_bytes(peek) {
-                Ok(ri) => ri,
-                Err(e) => {
-                    reply.error(e.to_errno());
-                    return;
-                }
-            };
-
-            // Get current extents
-            let extents = raw_inode.core_extents().unwrap_or_default();
-
-            // Start transaction
-            let mut tx = s.begin();
-
-            // Allocate blocks and build new extent list
-            let mut new_extents = Vec::new();
-            let mut extents_idx = 0;
-
-            for fblock in startoff..endoff {
-                // Find the extent covering this block (if any)
-                while extents_idx < extents.len() {
-                    let e = extents[extents_idx];
-                    let end = e.br_startoff + e.br_blockcount;
-                    if end <= fblock {
-                        // This extent is before the block - keep it
-                        new_extents.push(e);
-                        extents_idx += 1;
-                    } else if e.br_startoff <= fblock && fblock < end {
-                        // Block already allocated in this extent - keep extent
-                        new_extents.push(e);
-                        extents_idx += 1;
-                        break;
-                    } else {
-                        // Next extent is after this block
-                        break;
-                    }
-                }
-
-                // Check if we already added an extent covering this block
-                let already_allocated = new_extents
-                    .iter()
-                    .any(|e| e.br_startoff <= fblock && fblock < e.br_startoff + e.br_blockcount);
-
-                if already_allocated {
-                    continue;
-                }
-
-                // Need to allocate a block for this file block
-                // Allocate in the same AG as the file's inode
-                let agno = sb.locate_ino(xfs_ino).agno;
-                let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(&mut tx, &sb, agno, 1) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tx.abort();
-                        reply.error(e.to_errno());
-                        return;
-                    }
-                };
-                let ag_base = u64::from(agno) << sb.sb_agblklog;
-                let fsblock = ag_base + run.start as u64;
-
-                if grow_to.is_some() {
-                    let zeroes = vec![0u8; blocksize as usize];
-                    if let Err(e) = tx.write_data(sb.fsb_to_offset(fsblock), &zeroes) {
-                        tx.abort();
-                        return reply.error(e.to_errno());
-                    }
-                }
-
-                // Create extent record (try to coalesce with previous if adjacent)
-                let extent = crate::libxfuse::bmbt_rec::BmbtRec {
-                    br_startoff:   fblock,
-                    br_startblock: fsblock,
-                    br_blockcount: 1,
-                    br_flag:       grow_to.is_none(), // unwritten if past the end
-                };
-
-                // Simple coalescing: if last extent is adjacent, extend it
-                if let Some(last) = new_extents.last_mut() {
-                    if last.br_startoff + last.br_blockcount == extent.br_startoff
-                        && last.br_startblock + last.br_blockcount == extent.br_startblock
-                        && last.br_flag == extent.br_flag
-                    {
-                        last.br_blockcount += 1;
-                    } else {
-                        new_extents.push(extent);
-                    }
-                } else {
-                    new_extents.push(extent);
-                }
-            }
-
-            // Add any remaining extents
-            while extents_idx < extents.len() {
-                new_extents.push(extents[extents_idx]);
-                extents_idx += 1;
-            }
-
-            // ZERO_RANGE: write zeros to all blocks in the range
-            if zero_range {
-                let zero_buf = vec![0u8; sb.sb_blocksize as usize];
-                for fblock in startoff..endoff {
-                    let mut found = false;
-                    for e in &new_extents {
-                        if e.br_startoff <= fblock && fblock < e.br_startoff + e.br_blockcount {
-                            let skip = fblock - e.br_startoff;
-                            let fsblock = e.br_startblock + skip;
-                            let offset = sb.fsb_to_offset(fsblock);
-                            if let Err(e) = tx.write_bytes(offset, &zero_buf) {
-                                tx.abort();
-                                reply.error(e.to_errno());
-                                return;
-                            }
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        // Block is still a hole - allocate and zero
-                        let agno = sb.locate_ino(xfs_ino).agno;
-                        let (agno, run) = match crate::libxfuse::alloc::allocator::allocate_from(
-                            &mut tx, &sb, agno, 1,
-                        ) {
-                            Ok(r) => r,
-                            Err(e) => {
-                                tx.abort();
-                                reply.error(e.to_errno());
-                                return;
-                            }
-                        };
-                        let ag_base = u64::from(agno) << sb.sb_agblklog;
-                        let fsblock = ag_base + run.start as u64;
-                        let offset = sb.fsb_to_offset(fsblock);
-                        if let Err(e) = tx.write_bytes(offset, &zero_buf) {
-                            tx.abort();
-                            reply.error(e.to_errno());
-                            return;
-                        }
-                    }
-                }
-            }
-
-            // Write new extent list back to inode
-            if let Err(e) = raw_inode.set_core_extents(&new_extents) {
-                tx.abort();
-                reply.error(e.to_errno());
-                return;
-            }
-
-            raw_inode.set_nblocks(new_extents.iter().map(|e| e.br_blockcount).sum());
-
-            // Update inode metadata
-            raw_inode.set_mtime(std::time::SystemTime::now());
-            raw_inode.set_ctime(std::time::SystemTime::now());
-            if let Some(size) = grow_to {
-                raw_inode.set_size(size as i64);
-            }
-            raw_inode.finalise();
-
-            if let Err(e) = tx.write_bytes(inode_offset, raw_inode.as_bytes()) {
-                tx.abort();
-                reply.error(e.to_errno());
-                return;
-            }
-
-            if let Err(e) = tx.commit() {
-                reply.error(e.to_errno());
-                return;
-            }
-            s.refresh_inode(u64::from(ino));
-            reply.ok();
-        } else {
-            reply.error(Errno::ENOTSUP);
         }
     }
 
