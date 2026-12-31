@@ -659,35 +659,49 @@ impl State {
         // write_blocks reads the in-memory inode, allocates blocks, writes
         // data, updates extents, and commits — refreshing the inode cache on
         // success.
-        let mut errors: Vec<FsError> = Vec::new();
+        let bs = u64::from(self.sb.sb_blocksize);
+        let mut failed: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut needed = 0;
+        let mut error = None;
         for (offset, data) in coalesced {
             let end = offset + data.len() as u64;
-            match self.write_blocks(ino, offset, &data) {
-                Ok(()) => (),
-                Err(e) => {
-                    warn!("inode {ino}: flushing staged write at {offset}..{end} failed: {e}");
-                    errors.push(e);
-                }
+            if let Err(e) = self.write_blocks(ino, offset, &data) {
+                warn!("inode {ino}: flushing staged write at {offset}..{end} failed: {e}");
+                needed += end.div_ceil(bs) - offset / bs;
+                failed.push((offset, data));
+                error.get_or_insert(e);
             }
         }
 
-        // Release the global reservation for the blocks that were staged.
-        // At flush time, `allocate` inside write_blocks has decremented
-        // sb_fdblocks, so the global counter is restored by releasing the
-        // reservation that was made during staging.
+        // The caller was told that these writes succeeded, so what could not be
+        // written stays staged, with its share of the reservation, for a later
+        // flush to try again.
         if let Some(oi) = self.open_files.get_mut(&ino) {
+            let excess = oi.reserved.saturating_sub(needed);
+            oi.reserved -= excess;
+            self.reserved_blocks.release(excess);
+            if failed.is_empty() {
+                oi.delayed.take_dirty();
+            }
+            oi.staged_writes = failed;
+        }
+
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Forget the staged data of `ino` from `size` on, for a file being cut to
+    /// that length.
+    fn discard_staged_from(&mut self, ino: u64, size: u64) {
+        let Some(oi) = self.open_files.get_mut(&ino) else {
+            return;
+        };
+        oi.staged_writes.retain_mut(|(offset, data)| {
+            data.truncate(usize::try_from(size.saturating_sub(*offset)).unwrap_or(usize::MAX));
+            !data.is_empty()
+        });
+        if oi.staged_writes.is_empty() {
             self.reserved_blocks.release(std::mem::take(&mut oi.reserved));
         }
-
-        // Clear the delayed allocation state.
-        if let Some(oi) = self.open_files.get_mut(&ino) {
-            oi.delayed.take_dirty();
-        }
-
-        if !errors.is_empty() {
-            return Err(errors.into_iter().next().expect("errors is non-empty"));
-        }
-        Ok(())
     }
 
     /// Re-read a directory after it has been modified, so that later lookups
@@ -1729,8 +1743,9 @@ impl Filesystem for Volume {
             }
         };
         let _child_ino = s.make_fuse_ino(child_xfs_ino);
+        // The name can go even if the data cannot be written.
         if let Err(e) = s.flush_inode(_child_ino) {
-            return reply.error(e.to_errno());
+            warn!("inode {_child_ino}: flush before unlink failed: {e}");
         }
 
         // Read the child inode
@@ -2280,7 +2295,7 @@ impl Filesystem for Volume {
         if let Some(target) = target {
             let target = s.make_fuse_ino(target);
             if let Err(e) = s.flush_inode(target) {
-                return reply.error(e.to_errno());
+                warn!("inode {target}: flush before replacing it failed: {e}");
             }
         }
 
@@ -3073,6 +3088,10 @@ impl Filesystem for Volume {
     ) {
         let s = &mut *self.state.write().unwrap();
         let _ = fh;
+        // Data past the new end of a file does not have to be written first.
+        if let Some(wanted) = size {
+            s.discard_staged_from(u64::from(ino), wanted);
+        }
         // Flushing staged data updates the timestamps, so it has to happen
         // before any that the caller is about to set.
         if let Err(e) = s.flush_inode(u64::from(ino)) {

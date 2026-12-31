@@ -239,6 +239,7 @@ pub(crate) fn skipped_oracle_check(what: &str) {
     eprintln!("SKIPPED ORACLE CHECK ({n} so far): {what}");
 }
 
+mod ag_space;
 pub mod agf;
 pub mod agfl;
 pub mod agi;

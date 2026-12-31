@@ -963,6 +963,77 @@ fn writes_into_the_holes_of_a_sparse_file() {
     }
 }
 
+/// A write that cannot be flushed is reported, and its data is kept until it
+/// can be.  Every group header is made to say it is full, until freeing a file
+/// gets the count of that file's group worked out again.
+#[test]
+fn a_failed_flush_keeps_the_data() {
+    require_fusefs!();
+    let image = writable_copy(&GOLDENV4, "failed-flush");
+    let full = vec![0; group_count(&image)];
+    let free = set_group_free_counts(&image, &full);
+    let data = vec![0x5a; 64 * 1024];
+    with_rw_mount_at(&image, "failed-flush", |mnt| {
+        let mut f = std::fs::File::create(mnt.join("files/new.bin")).unwrap();
+        f.write_all(&data).unwrap();
+        f.sync_all().expect_err("there is nowhere to put the data");
+        f.sync_all().expect_err("and there still is not");
+        open_rw(&mnt.join("files/hello.txt")).set_len(0).unwrap();
+        f.sync_all().unwrap();
+    });
+    // Put back the counts of the groups nothing was done to.
+    let now = set_group_free_counts(&image, &full);
+    let restored: Vec<u32> = now
+        .iter()
+        .zip(&free)
+        .map(|(&now, &before)| if now == 0 { before } else { now })
+        .collect();
+    set_group_free_counts(&image, &restored);
+    with_ro_mount(&image, "failed-flush-ro", |mnt| {
+        assert_eq!(read_file(&mnt.join("files/new.bin")), data);
+    });
+    if let Err(complaints) = xfs_repair_check(&image) {
+        panic!("xfs_repair is not happy: {complaints}");
+    }
+}
+
+/// How many allocation groups the image has.
+fn group_count(image: &std::path::Path) -> usize {
+    use std::os::unix::fs::FileExt as _;
+    let mut bytes = [0; 4];
+    std::fs::File::open(image)
+        .unwrap()
+        .read_exact_at(&mut bytes, 88)
+        .unwrap();
+    u32::from_be_bytes(bytes) as usize
+}
+
+/// Set each group header's free block count, and return the old ones.
+fn set_group_free_counts(image: &std::path::Path, counts: &[u32]) -> Vec<u32> {
+    use std::os::unix::fs::FileExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(image)
+        .unwrap();
+    let be32 = |at| {
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, at).unwrap();
+        u32::from_be_bytes(bytes)
+    };
+    // The superblock's block size, group size and sector size.  The group
+    // header is the second sector of its group, with the count 52 bytes in.
+    let (blocksize, agblocks) = (u64::from(be32(4)), u64::from(be32(84)));
+    let sectsize = u64::from(be32(100) & 0xffff);
+    let mut old = Vec::new();
+    for (ag, new) in counts.iter().enumerate() {
+        let at = ag as u64 * agblocks * blocksize + sectsize + 52;
+        old.push(be32(at));
+        file.write_all_at(&new.to_be_bytes(), at).unwrap();
+    }
+    old
+}
+
 /// The file system has to agree that the image is still a file system.
 #[test]
 fn a_grown_file_leaves_the_image_consistent() {

@@ -258,7 +258,7 @@ impl Agfl {
         }
     }
 
-    fn set_entry(&mut self, i: u32, block: XfsAgblock) {
+    pub(super) fn set_entry(&mut self, i: u32, block: XfsAgblock) {
         let at = self.array_at + 4 * i as usize;
         BigEndian::write_u32(&mut self.bytes[at..], block);
     }
