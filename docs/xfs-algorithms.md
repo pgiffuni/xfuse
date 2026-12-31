@@ -125,19 +125,20 @@ roots and records both levels.
 header that says a block is free while its tree says it is taken is a block
 handed out twice.
 
-**xfuse module.** `alloc/free_space.rs` (one node of either tree),
-`alloc/allocator.rs` (the group as stored, through a transaction).
+**xfuse module.** `alloc/ag_space.rs` (loads a group's free runs, free list and
+tree blocks, edits them as a plain list, writes back what changed),
+`alloc/allocator.rs` (the group as stored, through a transaction),
+`alloc/free_space.rs` (read side of `FreeSpaceNode`).
 
 **implemented.**
 
 * Reading a node: header, records, keys, pointers, CRC (`FreeSpaceNode`).
-* `take_from_run`, `remove_range` (splitting records a range cuts through),
-  `put_run`, `insert_run`, `coalesce`, `covers_range`, `containing_run`.
+* `AgSpace::take`, `AgSpace::take_at`, `AgSpace::take_one`, `AgSpace::free`
+  — taking blocks from the smallest sufficient free run and freeing them back.
 * Leaf split (`split`), child insert/remove, key refresh, sibling relink,
   `absorb` for a merge.
-* `take_from_both_trees`, `free_in_both_trees`, `range_is_free`,
-  `first_run_from` — the two-tree coordination.
-* `FreeSpace::allocate` and `free_in_group` through a transaction.
+* `AgSpace::commit` writes back only the nodes that changed, recomputing tree
+  roots, the free list window, and b-tree block count from the final list shape.
 * **Root growth** (a leaf split that raises the tree a level) — implemented
   and reachable; `an_overflowing_leaf_takes_a_node_off_the_free_list` grows a
   group's tree a level at round 14.

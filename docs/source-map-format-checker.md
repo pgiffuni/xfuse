@@ -75,17 +75,16 @@ carry Pedro Giffuni's copyright.
 
 ### Free Space B+trees (`src/libxfuse/alloc/free_space.rs`)
 - `FreeSpaceNode` struct with read/write: `from_bytes`, `set_runs`, `runs`, `children`,
-  `key`, `child`, `remove_child`, `take_from_run`, `put_run`, `update_crc`, `into_bytes`
-- `FreeSpace<'a, B>` struct wraps tree operations: `allocate`, `free`, `summaries`, `runs`
+  `key`, `child`, `remove_child`, `take_from_run`, `put_run`, `update_crc`, `into_bytes`,
+  `insert_run`, `remove_range`, `coalesce`, `split`, `absorb`
 - `GroupBlocks` trait (implemented by `MemoryBlocks` for tests)
 - `GroupGeometry` struct: `agblocks`, `has_crc`, `by_block`
 - `walk(root, geometry, fetch)` function traverses tree and collects all free runs
-- `first_run_from`, `first_run_of_at_least` search functions
 - Record/pointer layout: `RECORD_LEN=8`, `PTR_LEN=4`, `KEY_LEN=8`, `ENTRY_LEN=12`
 - Magics: `XFS_ABTB_MAGIC`, `XFS_ABTC_MAGIC`, `XFS_AB3B_MAGIC`, `XFS_AB3C_MAGIC`
 - `MAX_TREE_DEPTH = 64` cycle protection
 - **Mostly reusable** for checker. For formatter, needs a tree builder that constructs
-  a B+tree leaf node from a list of FreeRun records.
+  a B+tree leaf node from a list of `FreeRun` records.
 
 ### Inode B+tree (`src/libxfuse/alloc/inobt.rs`)
 - `InobtNode` struct: `from_bytes`, `into_bytes`, `blank`, `insert_range`, `ranges`,

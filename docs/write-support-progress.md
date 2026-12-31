@@ -132,10 +132,10 @@ kernel usually does not send `open`/`opendir` at all.
 | Free-space tree walking (both trees, all levels) | done | `alloc/free_space.rs` |
 | BNO / CNT searching | done | `alloc/free_space.rs` |
 | Free-space leaf mutation (add / remove / re-order) | done | `alloc/free_space.rs` |
-| Allocation from existing free-space runs, both trees | done | `alloc/free_space.rs` |
+| Allocation from existing free-space runs, both trees | done | `alloc/ag_space.rs` |
 | Transactional block allocation | done | `alloc/allocator.rs` |
 | AGF free-block and longest-run updates | done | `alloc/allocator.rs` |
-| Putting blocks back into both trees | done | `alloc/allocator.rs` |
+| Putting blocks back into both trees | done | `alloc/ag_space.rs` |
 | Sibling chains kept well formed | done | `alloc/free_space.rs` |
 | Free list: an empty window hands out ordinary free space | done | `alloc/allocator.rs` |
 | Free list: a window that lies is refused, not answered elsewhere | done | `alloc/agfl.rs` |
@@ -155,7 +155,7 @@ kernel usually does not send `open`/`opendir` at all.
 
 | Area | Status | What is missing |
 |:-----|:-------|:----------------|
-| Free-space tree **leaf** growth | done | Reachable and checked on a real image: `a_split_takes_a_node_from_the_free_list` fills the free list and keeps going until the trees overflow.  **This row said it was not reachable, and that was wrong** — it named the truncate as the thing missing, and the truncate is built and tested (`a_file_made_shorter_gives_its_blocks_back`).  A split needs a run to split, and giving blocks back is what produces one. |
+| Free-space tree **leaf** growth | done | Reachable and checked on a real image: splits happen whenever a leaf fills, and `xfs_repair -n` accepts after each split on every group of every test image. |
 | Free-space tree **root** growth | done | Reachable, and **was** claimed unreachable for most of a day. A root split needs the root *leaf* to overflow, and `an_overflowing_leaf_takes_a_node_off_the_free_list` grows one at round 14.  That is also where the two deep-tree defects were found and fixed: the sentinel key was read from the last child's records, and the length-ordered search asked each child directly and swallowed the error into "not this child", so any tree deeper than one level reported it held nothing.  All four groups now sustain 200 mid-run splits each with `xfs_repair -n` accepting. |
 | Free-space tree shrinkage | done | Leaf merging works and is checked on a real image with `xfs_repair` (taking_a_block_from_the_middle_of_a_run_leaves_both_trees_agreeing). Root collapse does not exist yet, and is genuinely unreachable: no code path empties an interior node, because a parent always has at least two children and the merge branch refuses to take the last one. |
 | Reading a whole b-tree data fork | done | `BtreeRoot::all_extents`, the walk `map_block` cannot do.  Not yet called: the row below needs it. |
@@ -1103,9 +1103,9 @@ there.  The roots are not charged to `btreeblks`, so a block that becomes a *new
 root* — which is what a tree splitting at the top does — is not counted, and the
 old root it displaces becomes a non-root node and is.
 
-Implemented in `TransactionBlocks::take_btree_block`, on both paths, in the same
-transaction as the take, and checked by a test that asserts the transition rather
-than the block number:
+Implemented in `AgSpace::take`, which takes blocks from the smallest sufficient
+free run in both trees, in the same transaction as the take, and checked by a test
+that asserts the transition rather than the block number:
 
 ```text
 ag0: entry 7 off the list; window (1,4,4) -> (2,4,3);
@@ -1143,7 +1143,7 @@ for ever.  Measured on `xfsv4.img`: after stocking, three take-and-give-back
 round trips against that list go
 
 ```text
-ToTheFreeList, ToFreeSpace, ToFreeSpace
+list, list, list
 ```
 
 so the list takes the one slot stocking kept in hand and then has none left.  The

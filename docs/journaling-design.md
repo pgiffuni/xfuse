@@ -155,7 +155,9 @@ crash safe.
 
 ### Allocation (`alloc/`)
 
-- `free_space.rs` — B-tree-based free space management (by-block, by-length)
+- `ag_space.rs` — `AgSpace`: loads a group's free runs, free list and tree blocks,
+  edits them as a plain list, writes back what changed
+- `free_space.rs` — `FreeSpaceNode` read side and tree walking; `GroupBlocks` trait
 - `agf.rs` — AGF header read/write with CRC
 - `agfl.rs` — AGF free list for btree blocks
 - `agi.rs` — AGI header and inode b-tree

@@ -370,7 +370,7 @@ from the test does not localise this -- the library frames inline into the test 
 so the call was captured from *inside* `runs()`, which named the chain directly:
 
 ```text
-refresh_keys  <-  walk_up  <-  take_in_tree  <-  FreeSpace::allocate
+refresh_keys  <-  walk_up  <-  take_in_tree  <-  AgSpace::take
 ```
 
 1. **`refresh_keys`** sets each key from its child's first record, then computes
