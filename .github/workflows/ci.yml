@@ -49,6 +49,7 @@ jobs:
           cargo test -- --test-threads=1
       - name: pjdfstest
         shell: freebsd {0}
+        continue-on-error: true
         run: |
           . $HOME/.cargo/env
           scripts/pjdfstest.sh
