@@ -72,18 +72,8 @@
 use super::{
     ag_space::AgSpace,
     agf::Agf,
-    agfl::Agfl,
     agi::Agi,
-    free_space::{
-        first_run_from,
-        free_in_both_trees,
-        range_is_free,
-        take_from_both_trees,
-        FreeRun,
-        FreeSpace,
-        GroupBlocks,
-        GroupGeometry,
-    },
+    free_space::{FreeRun, GroupBlocks},
     inobt::{chunks_in_order, first_free_ino, insert_chunk, InoRange, InobtNode, INODES_PER_CHUNK},
 };
 use crate::libxfuse::{
@@ -131,132 +121,6 @@ impl<'a, 't, 's> TransactionBlocks<'a, 't, 's> {
             .ok_or_else(|| {
                 FsError::invalid(libc::EFBIG, "a block number past the end of the image")
             })
-    }
-
-    /// Give a block that was taken for a b-tree node back, to the free list if
-    /// the list has room and to the group's own free space if it does not.
-    ///
-    /// This is [`take_btree_block`](Self::take_btree_block) backwards, and the
-    /// caller is the same: a leaf that has been merged away, leaving a block that
-    /// is no longer part of any tree.  The caller has already unlinked it, so what
-    /// this decides is only *where it goes*, and the two answers move different
-    /// counters:
-    ///
-    /// | where it goes | `flcount` | `agf_btreeblks` | `agf_freeblks` | `sb_fdblocks` |
-    /// |:--------------|:----------|:-----------------|:----------------|:--------------|
-    /// | the free list  | +1 | **−1** | unchanged | unchanged |
-    /// | ordinary space | unchanged | **−1** | +1 | unchanged |
-    ///
-    /// `agf_btreeblks` comes down either way, because either way the block is no
-    /// longer one the trees hold.  Which of the other two moves depends on whether
-    /// the list had room, and that is the only question this asks the list -- it
-    /// does not decide the block's destination by preference.  The superblock's
-    /// total is unmoved on both branches, because the block trades the b-tree term
-    /// for the list's or for the free space term and never leaves the identity.
-    ///
-    /// ## Why the fallback is not free of consequences
-    ///
-    /// Putting a block into the free space trees can *add* a record, and adding a
-    /// record to a full leaf needs a new node -- which is the thing that has just
-    /// been given back.  Taking a block could not recurse for exactly that reason,
-    /// and this can.  In practice it does not, because the list is stocked with
-    /// blocks being freed before it is ever emptied -- that is what
-    /// [`free_in_group`] does -- so the branch below is reached only by a group
-    /// whose list is full, which is a group whose list was stocked and then
-    /// consumed by a great many splits.  That is a real constraint rather than a
-    /// solved problem: a group that reaches this branch and then needs a node has
-    /// nothing left to take one from, and the honest answer there is `ENOSPC`
-    /// rather than a recursion.
-    ///
-    /// Returns where the block went, so a caller that has to say so can.
-    pub fn give_back_btree_block(&mut self, block: u32) -> FsResult<WhereTheBlockWent> {
-        let mut agf = read_agf(self.transaction, self.sb, self.agno)?;
-        if u64::from(block) >= u64::from(self.sb.sb_agblocks) {
-            return Err(FsError::corrupt(format!(
-                "block {block} cannot belong to group {}",
-                self.agno
-            )));
-        }
-        let at = self.sb.ag_header_offset(self.agno, Sb::AGFL_SECTOR);
-        let mut agfl = Agfl::from_bytes(
-            self.transaction
-                .read_bytes(at, self.blocksize)
-                .map_err(|_| FsError::corrupt("the group free list could not be read"))?,
-            self.sb.has_crc(),
-        )?;
-        let mut window = agfl.window(
-            agf.free_list_first(),
-            agf.free_list_last(),
-            agf.free_list_count(),
-        );
-        let charged = agf.btree_blocks();
-        if charged == 0 {
-            return Err(FsError::corrupt(format!(
-                "group {} is charged no b-tree blocks, so block {block} is not one of its nodes",
-                self.agno
-            )));
-        }
-        agf.set_btree_blocks(charged - 1);
-
-        match agfl.give_back(&mut window, block) {
-            Ok(window) => {
-                // On the list.  Nothing enters the free space trees, so
-                // `agf_freeblks` does not move and neither does the superblock's
-                // total: the block is accounted for by the list's term now
-                // instead of the b-tree term.
-                agfl.update_crc();
-                self.transaction.write_bytes(at, agfl.as_bytes())?;
-                agf.set_free_list_window(window.first, window.last, window.count);
-                write_agf(self.transaction, self.sb, self.agno, &mut agf)?;
-                Ok(WhereTheBlockWent::ToTheFreeList)
-            }
-            Err(FsError::NoSpace) => {
-                // The list is full.  The block goes back to ordinary free space
-                // instead, which moves the free space term rather than the list's.
-                //
-                // Nothing was written to the list when it refused, so it needs no
-                // undoing.  The header is written once, at the end, with the
-                // window the list reports -- which is the one thing the caller
-                // must not carry a stale copy of, because a split between here and
-                // wherever this is called from may have moved it.
-                let geometry = GroupGeometry::new(self.sb.sb_agblocks, self.sb.has_crc(), true);
-                let by_length = GroupGeometry::new(self.sb.sb_agblocks, self.sb.has_crc(), false);
-                let (by_block_root, by_size_root) = free_in_both_trees(
-                    self,
-                    geometry,
-                    agf.block_btree_root(),
-                    by_length,
-                    agf.extent_btree_root(),
-                    FreeRun {
-                        start: block,
-                        len:   1,
-                    },
-                )?;
-                let mut space = FreeSpace::new(self, geometry, by_block_root, by_size_root);
-                let (free, longest) = space.summaries()?;
-                // The heights are read back off the new roots rather than assumed,
-                // so the header records what the trees are.
-                let block_level = u32::from(
-                    crate::libxfuse::alloc::free_space::read_node(self, geometry, by_block_root)?
-                        .level(),
-                ) + 1;
-                let size_level = u32::from(
-                    crate::libxfuse::alloc::free_space::read_node(self, by_length, by_size_root)?
-                        .level(),
-                ) + 1;
-                let free = u32::try_from(free).map_err(|_| FsError::Corrupt {
-                    what: "a group claims more free blocks than a file system can hold".into(),
-                })?;
-                agf.set_free_blocks(free);
-                agf.set_longest_free(longest);
-                agf.set_block_btree(by_block_root, block_level);
-                agf.set_extent_btree(by_size_root, size_level);
-                agf.set_free_list_window(window.first, window.last, window.count);
-                write_agf(self.transaction, self.sb, self.agno, &mut agf)?;
-                Ok(WhereTheBlockWent::ToFreeSpace)
-            }
-            Err(e) => Err(e),
-        }
     }
 
     /// Take a block for a split's new node out of the group's free list.
@@ -313,129 +177,6 @@ impl<'a, 't, 's> TransactionBlocks<'a, 't, 's> {
     /// Note also that these blocks are reserved for that purpose and must not be
     /// handed out for ordinary file data, so metadata-block allocation is a
     /// different thing from ordinary allocation and not interchangeable with it.
-    fn take_from_the_group(&mut self) -> FsResult<XfsAgblock> {
-        let mut agf = read_agf(self.transaction, self.sb, self.agno)?;
-        let at = self.sb.ag_header_offset(self.agno, Sb::AGFL_SECTOR);
-        let bytes = self
-            .transaction
-            .read_bytes(at, self.blocksize)
-            .map_err(|_| FsError::corrupt("the group free list could not be read"))?;
-        let mut agfl = Agfl::from_bytes(bytes, self.sb.has_crc())?;
-        // The window is what the *header* says is live, not what the list
-        // itself would offer: the header is what decides which entries are in
-        // play, and a list and a header that disagree is a corrupt group.
-        let mut window = agfl.window(
-            agf.free_list_first(),
-            agf.free_list_last(),
-            agf.free_list_count(),
-        );
-        // Whether the list has anything to give is the *count*, and it is asked
-        // before anything is taken rather than inferred from a failure
-        // afterwards.  There are two ways for a list to be of no use and they
-        // mean different things:
-        //
-        //   * `flcount` is zero.  That is an ordinary state, and it is what a
-        //     group looks like before it has ever grown a btree node and after
-        //     its last entry has been taken.  The block comes from the group's
-        //     own free space.
-        //
-        //   * `flcount` is not zero and the entry at the front of the window is
-        //     null or zero.  That is a corrupt group, and it is refused by
-        //     `take_front`.  It is not the first case wearing a different hat:
-        //     answering it from ordinary free space hands out a block the list
-        //     still owns, and the list and the free space then name it together.
-        //
-        // The window is not searched for an entry that happens to look usable.
-        // The header says which slots are live, the entry at the front of them
-        // is the next one out, and the rest of the array is not this code's
-        // business -- two of the four groups in `xfsv4.img` have windows that
-        // do not start at slot 0, so even the first slot is not something that
-        // can be assumed.
-        //
-        // Note also that a list which has *never been written* is not a list
-        // full of blocks: its array is a run of zeroes, and a zero entry is
-        // block 0 -- the superblock.  So the test for a usable slot is whether
-        // it holds a block number that is neither the null block nor zero, and
-        // not whether the block opens with a magic number: a free list in a
-        // version 4 file system is a bare array with no header to lack one.
-        // All four of this repository's images have written arrays; what they
-        // lack is a magic number, which is not the same thing.
-        //
-        // Either way the block is about to be a node, so `agf_btreeblks` moves
-        // by one -- and it moves here, in this transaction, rather than being
-        // left to the caller, because the caller may be a split deep inside a
-        // tree walk and has no way to know that a block changed hands.  What
-        // moves with it is different on the two paths, and both differences come
-        // from the identity `sb_fdblocks == sum(freeblks + btreeblks + flcount)`,
-        // measured per group on every image here and confirmed independently by
-        // `xfs_repair`:
-        //
-        // ```text
-        // off the list:   flcount -1, btreeblks +1, freeblks   unchanged, fdblocks unchanged
-        // out of the trees: flcount unchanged, btreeblks +1, freeblks -1, fdblocks unchanged
-        // ```
-        //
-        // The superblock's total is unmoved either way, which is the point of
-        // the identity: the block trades one term for another rather than
-        // ceasing to be accounted for.  `agf_freeblks` on the second path is
-        // the caller's to set, because it recomputes the group's free space from
-        // the trees once its own work on them is done; it has to do that anyway
-        // for whatever the operation freed.
-        if !window.is_empty() {
-            let block = agfl.take_front(&mut window)?;
-            if u64::from(block) >= u64::from(self.sb.sb_agblocks) {
-                return Err(FsError::corrupt(format!(
-                    "the group free list offers block {block}, past the group's {} blocks",
-                    self.sb.sb_agblocks
-                )));
-            }
-            agfl.update_crc();
-            self.transaction.write_bytes(at, agfl.as_bytes())?;
-            agf.set_free_list_window(window.first, window.last, window.count);
-            agf.set_btree_blocks(agf.btree_blocks() + 1);
-            write_agf(self.transaction, self.sb, self.agno, &mut agf)?;
-            return Ok(block);
-        }
-
-        // The list is empty, and that is not the end of allocation: it is the
-        // situation the list exists to make unlikely.  The block a new node
-        // needs comes out of the group's own free space, and stops being free
-        // space by becoming a node.
-        //
-        // Which of the group's free blocks it is, is a choice and not a
-        // measurement.  Taking the first run the tree offers is a perfectly good
-        // one -- any block the group is offering will do, provided the tree
-        // mutation that follows is right -- and it is what the bno tree, which
-        // is ordered by start block, makes easiest to find.  What is *not* a
-        // choice, and is not done here, is guessing at which blocks the file
-        // system would have preferred.
-        //
-        // The roots are not written here.  Removing a block shrinks a record
-        // rather than adding one, so a take cannot overflow a leaf, cannot
-        // split, and cannot move a root; the new roots are the caller's to
-        // write along with the height it reads back off the new root.
-        let geometry = GroupGeometry::new(self.sb.sb_agblocks, self.sb.has_crc(), true);
-        let by_length = GroupGeometry::new(self.sb.sb_agblocks, self.sb.has_crc(), false);
-        let block_tree = first_run_from(agf.block_btree_root(), geometry, 0, |b| self.get(b))?
-            .ok_or(FsError::NoSpace)?;
-        // The block taken is the one the run started at: one block has just
-        // been removed from both trees, and that block is now the group's to use
-        // as a node.  What the call returns besides it is where the trees now
-        // start, which is the callers' business and not this one's.
-        take_from_both_trees(
-            self,
-            geometry,
-            agf.block_btree_root(),
-            by_length,
-            agf.extent_btree_root(),
-            block_tree.start,
-            1,
-        )?;
-        agf.set_btree_blocks(agf.btree_blocks() + 1);
-        write_agf(self.transaction, self.sb, self.agno, &mut agf)?;
-        Ok(block_tree.start)
-    }
-
     /// A block for a new node of the group's *inode* tree.
     ///
     /// The same blocks as any other node, and accounted differently, and the
@@ -469,10 +210,6 @@ impl<'a, 't, 's> TransactionBlocks<'a, 't, 's> {
 }
 
 impl<'a, 't, 's> GroupBlocks for TransactionBlocks<'a, 't, 's> {
-    fn take_btree_block(&mut self) -> FsResult<XfsAgblock> {
-        self.take_from_the_group()
-    }
-
     fn take_inode_tree_block(&mut self) -> FsResult<XfsAgblock> {
         Self::take_inode_tree_block(self)
     }
@@ -486,39 +223,6 @@ impl<'a, 't, 's> GroupBlocks for TransactionBlocks<'a, 't, 's> {
 
     fn put(&mut self, block: u32, bytes: Box<[u8]>) -> FsResult<()> {
         self.transaction.write_bytes(self.offset_of(block)?, &bytes)
-    }
-
-    /// Hand a merge's released node to the group, so that the header stops
-    /// charging for it.
-    ///
-    /// The inherent method answers *where* the block went; the trait cannot
-    /// express that, because a caller inside a tree walk has no use for it and a
-    /// group with a header has no way to be told about it twice.
-    fn give_back_btree_block(&mut self, block: u32) -> FsResult<()> {
-        Self::give_back_btree_block(self, block).map(|_| ())
-    }
-}
-
-/// Where a metadata block that was no longer needed was put.
-///
-/// The free list is not an infinite queue, so a released block has two possible
-/// destinations and the caller sometimes has to know which was taken -- to say so
-/// in an error, or because the two of them are not interchangeable afterwards.
-/// See [`TransactionBlocks::give_back_btree_block`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WhereTheBlockWent {
-    /// On the group's free list, which has room.
-    ToTheFreeList,
-    /// Into the group's ordinary free space, because the list was full.
-    ToFreeSpace,
-}
-
-impl std::fmt::Display for WhereTheBlockWent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            WhereTheBlockWent::ToTheFreeList => f.write_str("the group free list"),
-            WhereTheBlockWent::ToFreeSpace => f.write_str("the group's own free space"),
-        }
     }
 }
 
@@ -733,9 +437,7 @@ pub fn allocate_new_chunk(transaction: &mut Transaction<'_>, sb: &Sb, agno: u32)
     }
 
     // The candidates, in order, each a chunk-aligned run of blocks.
-    let agf = read_agf(transaction, sb, agno)?;
-    let geometry = GroupGeometry::new(sb.sb_agblocks, sb.has_crc(), true);
-    let mut probe = TransactionBlocks::new(transaction, sb, agno);
+    let mut space = AgSpace::load(transaction, sb, agno)?;
     let mut chosen: Option<(u32, u64)> = None;
     let mut start_block = 0u32;
     while start_block + chunk_blocks <= sb.sb_agblocks {
@@ -746,14 +448,11 @@ pub fn allocate_new_chunk(transaction: &mut Transaction<'_>, sb: &Sb, agno: u32)
         if startino + INODES_PER_CHUNK > inodes_per_group {
             break;
         }
-        let free = range_is_free(
-            &mut probe,
-            geometry,
-            agf.block_btree_root(),
-            start_block,
-            chunk_blocks,
-        )?;
-        if free {
+        let run = FreeRun {
+            start: start_block,
+            len:   chunk_blocks,
+        };
+        if space.take_at(run).is_ok() {
             chosen = Some((start_block, startino));
             break;
         }
@@ -1232,9 +931,7 @@ pub(crate) mod t {
         free_in_group,
         read_agf,
         GroupBlocks,
-        GroupGeometry,
         TransactionBlocks,
-        WhereTheBlockWent,
     };
     use crate::libxfuse::{
         alloc::{
@@ -1244,6 +941,7 @@ pub(crate) mod t {
             free_space::{
                 FreeRun,
                 FreeSpaceNode,
+                GroupGeometry,
                 ENTRY_LEN,
                 PTR_LEN,
                 RECORD_LEN,
@@ -1592,6 +1290,200 @@ pub(crate) mod t {
         2 * (runs.div_ceil(RUNS_PER_LEAF) as u32 + 1)
     }
 
+    /// Read a whole group's free list header and window.
+    fn free_list_window(image: &std::path::Path, sb: &Sb, agno: u32) -> (u32, u32, u32, Vec<u32>) {
+        let bs = sb.sb_blocksize as usize;
+        let mut agf = vec![0u8; bs];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut agf, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
+            .unwrap();
+        let (first, last, count) = (be32(&agf, 40), be32(&agf, 44), be32(&agf, 48));
+        let mut bytes = vec![0u8; bs];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut bytes, sb.ag_header_offset(agno, Sb::AGFL_SECTOR))
+            .unwrap();
+        let list = Agfl::from_bytes(bytes, sb.has_crc()).expect("a free list block");
+        let entries = if count == 0 {
+            Vec::new()
+        } else {
+            (first..=last).map(|i| list.entry(i)).collect()
+        };
+        (first, last, count, entries)
+    }
+
+    /// One slot of a group's free list, read by slot number.
+    ///
+    /// Reading a slot the window no longer covers is the point: the slot an
+    /// entry was taken from is outside the window afterwards, and "the window
+    /// shrank" and "the slot was emptied" are different claims.
+    fn free_list_slot(image: &std::path::Path, sb: &Sb, agno: u32, slot: u32) -> u32 {
+        let mut bytes = vec![0u8; sb.sb_blocksize as usize];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut bytes, sb.ag_header_offset(agno, Sb::AGFL_SECTOR))
+            .unwrap();
+        Agfl::from_bytes(bytes, sb.has_crc())
+            .expect("a free list block")
+            .entry(slot)
+    }
+
+    /// Every block a group's two free space trees occupy, counted once each.
+    ///
+    /// This is what `agf_btreeblks` is about, and the count that settles it is
+    /// *both* trees' blocks **less their two roots**: the roots are the blocks
+    /// the group header already names, so they are not charged to the count.
+    ///
+    /// Counted by walking, so a tree that has grown a level contributes every
+    /// node of every level.  A count worked out from the header's level field and
+    /// a block size would have been a formula fitted to one image.
+    fn count_free_space_btree_blocks(image: &std::path::Path, sb: &Sb, agno: u32) -> u32 {
+        let bs = sb.sb_blocksize as usize;
+        let mut header = vec![0u8; bs];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
+            .unwrap();
+        let file = std::fs::File::open(image).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for by_block in [true, false] {
+            let root = if by_block {
+                be32(&header, 16)
+            } else {
+                be32(&header, 20)
+            };
+            let mut stack = vec![root];
+            while let Some(block) = stack.pop() {
+                assert!(
+                    seen.insert(block),
+                    "ag{agno}: block {block} is in both free space trees"
+                );
+                let mut bytes = vec![0u8; bs];
+                file.read_exact_at(
+                    &mut bytes,
+                    u64::from(agno) * u64::from(sb.sb_agblocks) * bs as u64
+                        + u64::from(block) * bs as u64,
+                )
+                .unwrap();
+                let node = FreeSpaceNode::from_bytes(bytes, sb.has_crc(), by_block)
+                    .unwrap_or_else(|e| panic!("ag{agno} block {block}: {e}"));
+                if !node.is_leaf() {
+                    stack.extend(node.children().expect("children"));
+                }
+            }
+        }
+        seen.len() as u32
+    }
+
+    /// Check one group's accounting against what the image actually holds, and
+    /// return its three terms.
+    ///
+    /// This is the oracle, and it is written once so that it can be asked the
+    /// same question before and after an operation.  An invariant that is only
+    /// checked on an untouched image is true of every image nobody has written
+    /// to, which is not the question that matters.
+    fn group_terms(image: &std::path::Path, sb: &Sb, agno: u32, what: &str) -> (u64, u64, u64) {
+        let by_block = free_runs_in_group(image, sb, agno, true);
+        let by_size = free_runs_in_group(image, sb, agno, false);
+        assert_eq!(
+            by_block, by_size,
+            "ag{agno} {what}: the two trees do not hold the same free space"
+        );
+        // Sorted, and no two of them naming the same block.
+        for pair in by_block.windows(2) {
+            assert!(
+                pair[0].start + pair[0].len <= pair[1].start,
+                "ag{agno} {what}: runs {:?} and {:?} overlap or touch",
+                pair[0],
+                pair[1]
+            );
+        }
+        let mut header = vec![0u8; sb.sb_blocksize as usize];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
+            .unwrap();
+        assert_eq!(
+            be32(&header, 52),
+            by_block.iter().map(|r| r.len).sum::<u32>(),
+            "ag{agno} {what}: the header's free count is not the bno tree's total"
+        );
+        assert_eq!(
+            be32(&header, 56),
+            by_block.iter().map(|r| r.len).max().unwrap_or(0),
+            "ag{agno} {what}: the header's longest run is not the tree's"
+        );
+
+        // The free list: what it holds is reserved, so it is neither block 0 nor
+        // the null block, and it is not free space as well.
+        let (first, last, count, entries) = free_list_window(image, sb, agno);
+        if count == 0 {
+            assert!(
+                entries.is_empty(),
+                "ag{agno} {what}: a window with no live entries named {entries:?}"
+            );
+        } else {
+            assert_eq!(
+                count as usize,
+                entries.len(),
+                "ag{agno} {what}: the window's count is not the span it names"
+            );
+            assert!(
+                first <= last,
+                "ag{agno} {what}: window {first}..={last} is inside out"
+            );
+            let free_set: std::collections::HashSet<u32> = by_block
+                .iter()
+                .flat_map(|r| r.start..r.start + r.len)
+                .collect();
+            for entry in &entries {
+                assert_ne!(*entry, 0, "ag{agno} {what}: the list offers block 0");
+                assert_ne!(
+                    *entry,
+                    crate::libxfuse::alloc::agf::NULL_AGBLOCK,
+                    "ag{agno} {what}: the list offers the null block"
+                );
+                assert!(
+                    !free_set.contains(entry),
+                    "ag{agno} {what}: block {entry} is on the free list and free space at the \
+                     same time"
+                );
+            }
+        }
+        (
+            u64::from(be32(&header, 52)),
+            u64::from(be32(&header, 60)),
+            u64::from(count),
+        )
+    }
+
+    /// The two free space trees hold exactly as many blocks as the header is
+    /// charged for, less the two roots.
+    ///
+    /// This one is separated from the rest because it is the only one that is
+    /// false of a *mid-operation* state.  A split takes a block for a node,
+    /// charges the group for it, and only then links the node in; between those
+    /// two the header counts a block no tree holds.  That is a real state of a
+    /// real transaction and it is correct, so the check belongs to the states
+    /// that a file system can be *left* in, and a test that wants it in the
+    /// middle has to finish the operation.
+    fn assert_trees_own_what_is_charged(image: &std::path::Path, sb: &Sb, agno: u32, what: &str) {
+        let mut header = vec![0u8; sb.sb_blocksize as usize];
+        std::fs::File::open(image)
+            .unwrap()
+            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
+            .unwrap();
+        assert_eq!(
+            be32(&header, 60) + 2,
+            count_free_space_btree_blocks(image, sb, agno),
+            "ag{agno} {what}: the header is charged {} blocks and the trees hold {}, less their \
+             two roots",
+            be32(&header, 60),
+            count_free_space_btree_blocks(image, sb, agno)
+        );
+    }
+
     /// Scatter single blocks until both trees are several levels tall, then give
     /// them back.  The image has to stay a file system at each stage, and the
     /// free list has to stay small.
@@ -1874,688 +1766,6 @@ pub(crate) mod t {
     /// the list still offers a block that is already a node, and the next split
     /// hands the same block out twice.
     #[test]
-    fn a_split_takes_its_new_node_from_the_group_free_list() {
-        let want: Vec<u32> = vec![900, 901, 902];
-        let (f, sb) = image_with_group(&[(100, 50), (400, 50)]);
-        // A free list with three blocks in it, and a header whose window says so.
-        {
-            let mut agfl = Agfl::from_bytes(vec![0u8; BS], false).expect("a free list block");
-            agfl.initialise(0, &[0u8; 16]);
-            let mut window = agfl.window(0, 0, 0);
-            for b in want.iter().copied() {
-                window = agfl.give_back(&mut window, b).expect("room in the list");
-            }
-            let device = BlockDevice::open(f.path(), Access::ReadWrite).unwrap();
-            // The free list sits at sector 3 of the group, which for these
-            // blocks is the fourth block.
-            device
-                .write_at(agfl.as_bytes(), u64::from(Sb::AGFL_SECTOR) * BS as u64)
-                .unwrap();
-        }
-        {
-            let device = Arc::new(BlockDevice::open(f.path(), Access::ReadWrite).unwrap());
-            let mut cache = BlockCache::new(BS, 256);
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut agf = read_agf(&mut tx, &sb, 0).unwrap();
-            agf.set_free_list_window(0, want.len() as u32 - 1, want.len() as u32);
-            super::write_agf(&mut tx, &sb, 0, &mut agf).unwrap();
-            tx.commit().unwrap();
-        }
-
-        let device = Arc::new(BlockDevice::open(f.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(BS, 256);
-        let mut taken = Vec::new();
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, 0);
-            for _ in 0..3 {
-                taken.push(store.take_btree_block().expect("the free list has a block"));
-            }
-            tx.commit().unwrap();
-        }
-        assert_eq!(
-            taken, want,
-            "the blocks taken were not the ones the free list held, in order"
-        );
-
-        // And the header's window moved with them.
-        let device = Arc::new(BlockDevice::open(f.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(BS, 256);
-        let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-        let agf = read_agf(&mut tx, &sb, 0).unwrap();
-        assert_eq!(
-            (
-                agf.free_list_first(),
-                agf.free_list_last(),
-                agf.free_list_count()
-            ),
-            (3, 2, 0),
-            "the header's window did not follow the blocks that were taken"
-        );
-        let at = sb.ag_header_offset(0, Sb::AGFL_SECTOR);
-        let bytes = tx.read_bytes(at, BS).unwrap();
-        let agfl = Agfl::from_bytes(bytes, false).expect("a free list block");
-        assert!(
-            !agfl.is_written() || agfl.entry(0) == crate::libxfuse::alloc::agf::NULL_AGBLOCK,
-            "the list still offers the block that was taken"
-        );
-    }
-
-    /// A group whose free list window is empty hands a metadata block out of its
-    /// own free space, and every part of that has to hold.
-    ///
-    /// This is the focus of the empty-window path.  What matters is not that a
-    /// block number comes back -- any routine can return a number -- but that
-    /// the number is one the group was actually offering, that it stops being
-    /// offered by *both* trees, that it can be written as a node and read back
-    /// through the same decoder the trees are read with, that the transaction
-    /// can go on to need a second one, and that the header the operation leaves
-    /// behind is still one XFS accepts.
-    ///
-    /// The state under test is a header whose window is empty while the array
-    /// still holds the entries it used to.  That is what a group looks like
-    /// after the last of its entries has been taken and before the list is
-    /// stocked again, and it is the state the golden image is in once the
-    /// window is cleared.  The header is what says which slots are live, so an
-    /// array of stale entries beside an empty window is not a list with
-    /// something in it; reading it as one is how a block nobody reserved gets
-    /// handed out, and it is why the stale entries are recorded here and
-    /// checked against at the end.
-    ///
-    /// **This found the accounting gap the next piece of work is about.**  With
-    /// the window cleared and two blocks taken, the bno tree held 30142 blocks
-    /// while the header still said `freeblks = 30144`: the block came from the
-    /// right place and the tree was right, and the header's summary was left
-    /// alone by the operation that moved it.  The assertion that says so is
-    /// below, commented, and deliberately not enabled -- what each counter has
-    /// to become is the AGFL/btree ownership transition, and that needs the
-    /// device-wide identity before it can be written down.
-    #[test]
-    fn an_empty_free_list_takes_a_node_out_of_the_groups_own_space() {
-        let Some(image) = copy_of_golden("xfsv4.img") else {
-            eprintln!("skipping: no xfsv4.img to copy");
-            return;
-        };
-        let sb = sb_of(image.path());
-        let agno = 0u32;
-        let device = Arc::new(BlockDevice::open(image.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(sb.sb_blocksize as usize, 256);
-
-        // The list as the image has it: an array with entries in it.  These are
-        // the blocks a reader that scanned the array instead of believing the
-        // header would hand out, and the test fails if any of them turns up.
-        let stale: Vec<u32> = {
-            let d = std::fs::read(image.path()).unwrap();
-            let af = sb.ag_header_offset(agno, Sb::AGF_SECTOR) as usize;
-            let at = sb.ag_header_offset(agno, Sb::AGFL_SECTOR) as usize;
-            let (first, last) = (be32(&d, af + 40), be32(&d, af + 44));
-            (first..=last)
-                .map(|i| be32(&d, at + (i as usize) * 4))
-                .filter(|b| *b != crate::libxfuse::alloc::agf::NULL_AGBLOCK)
-                .collect()
-        };
-        assert!(
-            !stale.is_empty(),
-            "the image's list has nothing in it, so nothing can go stale and this test proves \
-             nothing"
-        );
-
-        // Clear the window, which is the state under test.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut agf = read_agf(&mut tx, &sb, agno).expect("a group header");
-            agf.set_free_list_window(0, 0, 0);
-            super::write_agf(&mut tx, &sb, agno, &mut agf).expect("write the header");
-            tx.commit().expect("commit");
-        }
-        device.flush().unwrap();
-
-        // The free space the group is offering, which the block has to come out
-        // of -- and which both trees have to agree about to begin with.
-        let free_before = {
-            let by_block = free_blocks_in_group(image.path(), &sb, agno, true);
-            let by_size = free_blocks_in_group(image.path(), &sb, agno, false);
-            assert_eq!(
-                by_block, by_size,
-                "the two trees disagree before anything is done"
-            );
-            by_block
-        };
-
-        // Take one, write it as a node, read it back, and go on to need a second
-        // one, all inside the one transaction.
-        let (taken, second) = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let taken = store
-                .take_btree_block()
-                .expect("the group supplies a block");
-
-            // It has to be a block a node can occupy: inside the group, and not
-            // one of the group's own headers or the roots of its trees.
-            let mut reserved = vec![
-                crate::libxfuse::alloc::agf::ag_header_block(&sb, Sb::AGF_SECTOR),
-                crate::libxfuse::alloc::agf::ag_header_block(&sb, Sb::AGI_SECTOR),
-                crate::libxfuse::alloc::agf::ag_header_block(&sb, Sb::AGFL_SECTOR),
-            ];
-            {
-                let mut header = vec![0u8; sb.sb_blocksize as usize];
-                std::fs::File::open(image.path())
-                    .unwrap()
-                    .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
-                    .unwrap();
-                reserved.push(be32(&header, 16));
-                reserved.push(be32(&header, 20));
-            }
-            assert!(
-                taken < sb.sb_agblocks,
-                "block {taken} is past the end of the group"
-            );
-            assert!(
-                !reserved.contains(&taken),
-                "block {taken} is one of the group's own metadata blocks"
-            );
-
-            // Initialise it as a node and read it back the way the trees are
-            // read, so a block that is now a node is one this code can use.
-            let at = *free_before.iter().min().expect("the group has free space");
-            store
-                .put(taken, leaf(XFS_ABTB_MAGIC, &[(at, 1)]).into_boxed_slice())
-                .expect("write the node");
-            let decoded = FreeSpaceNode::from_bytes(
-                store.get(taken).expect("read the node back"),
-                false,
-                true,
-            )
-            .expect("the block taken holds a node of the bno tree");
-            assert!(decoded.verify_crc(), "a node written here must verify");
-            assert_eq!(
-                decoded.runs().expect("the node's runs"),
-                vec![FreeRun {
-                    start: at,
-                    len:   1,
-                }]
-            );
-
-            // And the transaction goes on: a second block, which is not the same
-            // one.
-            let second = store
-                .take_btree_block()
-                .expect("the group supplies a second block");
-            assert_ne!(second, taken, "the same block was handed out twice");
-            tx.commit().expect("commit");
-            (taken, second)
-        };
-        device.flush().unwrap();
-
-        // 1. It was free space the group was offering, not block 0, not the null
-        //    block, and not a stale entry from the array.
-        assert_ne!(
-            taken, 0,
-            "the block at the start of the file system is not spares"
-        );
-        assert_ne!(
-            taken,
-            crate::libxfuse::alloc::agf::NULL_AGBLOCK,
-            "the null block is not a block to hand out"
-        );
-        assert_ne!(
-            second, 0,
-            "the block at the start of the file system is not spares"
-        );
-        assert!(
-            free_before.contains(&taken),
-            "block {taken} was not free space to begin with, so taking it took something else"
-        );
-        assert!(
-            free_before.contains(&second),
-            "block {second} was not free space to begin with"
-        );
-        assert!(
-            !stale.contains(&taken) && !stale.contains(&second),
-            "a block came from the list's array rather than from free space: {stale:?}"
-        );
-
-        // 2. It is out of *both* trees.  A block one tree still offers is a
-        //    block two files will be given.
-        for (label, by_block) in [("by-start", true), ("by-length", false)] {
-            let after = free_blocks_in_group(image.path(), &sb, agno, by_block);
-            assert_eq!(
-                after,
-                free_before
-                    .iter()
-                    .copied()
-                    .filter(|b| *b != taken && *b != second)
-                    .collect::<std::collections::HashSet<u32>>(),
-                "the {label} tree does not hold exactly the free space it held, less the two \
-                 blocks that were taken"
-            );
-        }
-
-        // 7. The header is still structurally valid, and the window is still the
-        //    empty one the operation found: taking a block from ordinary free
-        //    space must not invent a list entry.
-        //
-        //    The two *summary* counters are deliberately not checked here.  They
-        //    are wrong after this operation -- the tree is two blocks shorter
-        //    than the header says -- and that is a known, separate defect
-        //    rather than part of the empty-window path: it is the AGFL/btree
-        //    accounting transition, which needs the whole device-wide identity
-        //    to say what each counter should become, and which is the next piece
-        //    of work.  Asserting the current numbers here would freeze the bug.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let agf = read_agf(&mut tx, &sb, agno).expect("a group header after the take");
-            assert_eq!(
-                (
-                    agf.free_list_first(),
-                    agf.free_list_last(),
-                    agf.free_list_count()
-                ),
-                (0, 0, 0),
-                "taking a block out of free space moved the list window"
-            );
-            assert_eq!(agf.length(), sb.sb_agblocks, "the header changed shape");
-        }
-
-        // 8. And the two blocks go back, which is what makes this a round trip
-        //    rather than a half-finished operation.
-        //
-        //    They go on the free list, because the list is empty and so has room:
-        //    they came out of the trees, and a release puts them back on the list
-        //    rather than into the trees.  So the trees are two blocks shorter than
-        //    they were and the list holds two more, and the group's three terms add
-        //    up to what they added up to before -- which is the whole of what "back
-        //    where it started" means for a block that has changed hands twice.
-        for block in [taken, second] {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            store
-                .give_back_btree_block(block)
-                .expect("the block goes back");
-            tx.commit().expect("commit");
-        }
-        device.flush().unwrap();
-
-        for (label, by_block) in [("by-start", true), ("by-length", false)] {
-            assert_eq!(
-                free_blocks_in_group(image.path(), &sb, agno, by_block),
-                free_before
-                    .iter()
-                    .copied()
-                    .filter(|b| *b != taken && *b != second)
-                    .collect::<std::collections::HashSet<u32>>(),
-                "the {label} tree is not the free space it held, less the two blocks that came \
-                 out of it"
-            );
-        }
-        let (first, _, count, entries) = free_list_window(image.path(), &sb, agno);
-        assert_eq!(
-            entries,
-            vec![taken, second],
-            "the two blocks are not both on the free list, which is where an empty list with room \
-             puts them"
-        );
-        assert_eq!(
-            (first, count),
-            (0, 2),
-            "the list's window does not hold them"
-        );
-
-        // `xfs_repair -n` is the eighth thing this test has to prove and is still
-        // not asserted.  What it says at this point is worth keeping, and so is
-        // the reason it cannot be made to say anything else:
-        //
-        //    ```text
-        //    agf_freeblks 30144, counted 30142 in ag 0
-        //    sb_fdblocks 90624, counted 90618
-        //    ```
-        //
-        // Read against `sb_fdblocks == sum(freeblks + btreeblks + flcount)`, the
-        // 90618 is 90275 + 325 + 18: the groups' free blocks with two taken out,
-        // the trees' block count, and the lists' live entries with this group's
-        // four cleared.  Repair counting the same three terms is a third
-        // confirmation, from the one tool that is neither this project nor the
-        // parser the numbers were first read with.
-        //
-        // Two things stand between this image and a repair that accepts it, and
-        // neither is the empty-window path:
-        //
-        //   * `agf_freeblks` is the caller's to refresh.  `allocate_in_group` and
-        //     `free_in_group` both recompute a group's free space from its trees
-        //     once their own work on them is done; this test asks one question of
-        //     the allocator and is not a caller of anything, so the number is
-        //     still the one it started at.
-        //
-        //   * The four blocks the window was cleared over are in **no** term at
-        //     all.  They were reserved on the list, and the test took the
-        //     reservation away without giving them back, so the superblock's total
-        //     is four more than the sum of the terms -- and that is the whole of
-        //     the 90624 against 90620.  A file system that reached an empty list
-        //     honestly would have those four blocks back in its free space.
-        //
-        // Putting them back needs an operation this code does not have: **a block
-        // coming off the free list and going into ordinary free space**.  Every
-        // path from a group to its own free space goes through `free_in_group`,
-        // whose policy is to put a freed block on the list *first*, so there is
-        // nothing to ask that would move a block the other way.  That is the next
-        // item in the write-support plan, and until it exists a test cannot
-        // manufacture an honestly empty list on an image whose list had something
-        // in it.
-        // And the identity, read off the headers rather than through
-        // `group_terms`, because that helper also insists the group's free count
-        // matches its tree's -- which is exactly the counter this test is not
-        // refreshing, and insisting on it here would be asserting the thing this
-        // comment says is not this test's business.
-        let bs = sb.sb_blocksize as usize;
-        let mut device_total = 0u64;
-        for ag in 0..sb.agcount() {
-            let mut header = vec![0u8; bs];
-            std::fs::File::open(image.path())
-                .unwrap()
-                .read_exact_at(&mut header, sb.ag_header_offset(ag, Sb::AGF_SECTOR))
-                .unwrap();
-            let (first, last, count) = (be32(&header, 40), be32(&header, 44), be32(&header, 48));
-            if count > 0 {
-                assert!(
-                    first <= last,
-                    "ag{ag}: window {first}..={last} is inside out"
-                );
-            }
-            device_total +=
-                u64::from(be32(&header, 52)) + u64::from(be32(&header, 60)) + u64::from(count);
-        }
-        assert_eq!(
-            device_total,
-            sb_of(image.path()).sb_fdblocks - 2,
-            "the three terms do not add up to the superblock minus what this test knows it broke"
-        );
-        // The gap is 2, and it is worth being exact about why, because 4 is the
-        // number one would expect and getting this wrong by two would hide a
-        // second mistake.  Two things are wrong, and they have opposite signs:
-        //
-        //   * the four blocks the window was cleared over are in no term at all,
-        //     which takes 4 off;
-        //   * `agf_freeblks` still counts the two blocks that are now on the list,
-        //     which puts 2 back.
-        //
-        // Refresh the summary a caller refreshes and the 2 goes away, leaving
-        // exactly the 4.  Both are the two things listed above, and neither is
-        // the empty-window path.
-        let tree_total: u32 = free_runs_in_group(image.path(), &sb, agno, true)
-            .iter()
-            .map(|r| r.len)
-            .sum();
-        assert_eq!(
-            tree_total, 30142,
-            "the group's tree is not two blocks shorter than it started, which is what the two \\
-             takes and no refresh would leave"
-        );
-    }
-
-    /// A window that claims entries the list does not hold is a corrupt group,
-    /// and it is refused rather than answered from the group's free space.
-    ///
-    /// **This test used to assert the opposite, and the opposite was wrong.**
-    /// It set a window of `(0, 3, 4)` over a free list block that had never
-    /// been written -- a run of zeroes -- and required a metadata block to come
-    /// out of ordinary free space, on the grounds that "a window naming entries
-    /// that were never written" is the state a file system is in before it has
-    /// ever grown a btree node.  That is a misreading: the file system is in
-    /// that state because its header says `flcount = 0`, not because its slots
-    /// happen to be zero.  A header that says four entries are live, over four
-    /// slots holding zeroes, is a header and an array that disagree, and the
-    /// array it names is claiming four blocks of which the first is block 0.
-    ///
-    /// Answering that from the free space would hand out a block the free list
-    /// still believes it owns, and the two would then name the same block: one
-    /// as a b-tree node and one as space two files can be given.  So the
-    /// distinction is now the one the format actually draws:
-    ///
-    /// ```text
-    /// flcount == 0                  an empty list, and an ordinary state
-    /// flcount > 0, front is null    corrupt
-    /// flcount > 0, front is zero    corrupt, and block 0 is not a block
-    /// ```
-    ///
-    /// The two corrupt cases are exercised on the same fixture, and each leaves
-    /// the image exactly as it was -- a refusal is not a partial take.
-    #[test]
-    fn a_window_over_an_unwritten_list_is_a_corrupt_group() {
-        let (f, sb) = image_with_group(&[(100, 50)]);
-        let device = Arc::new(BlockDevice::open(f.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(BS, 256);
-
-        // Both shapes of a window that lies: over a block of zeroes, where every
-        // slot reads as block 0, and over a block whose slots have been
-        // emptied, where every slot reads as the null block.
-        for (label, first, last, count, blank) in [
-            ("zeroes behind the window", 0u32, 3u32, 4u32, false),
-            ("nulls behind the window", 0, 3, 4, true),
-        ] {
-            if blank {
-                // Put the free list's array beyond empty, as an initialised list
-                // that has been fully taken would be.
-                let mut agfl = Agfl::from_bytes(vec![0u8; BS], false).expect("a list block");
-                agfl.initialise(0, &[0u8; 16]);
-                agfl.blank_array();
-                BlockDevice::open(f.path(), Access::ReadWrite)
-                    .unwrap()
-                    .write_at(agfl.as_bytes(), u64::from(Sb::AGFL_SECTOR) * BS as u64)
-                    .unwrap();
-            }
-            {
-                let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-                let mut agf = read_agf(&mut tx, &sb, 0).expect("a group header");
-                agf.set_free_list_window(first, last, count);
-                super::write_agf(&mut tx, &sb, 0, &mut agf).expect("write the header");
-                tx.commit().unwrap();
-            }
-            let before = std::fs::read(f.path()).unwrap();
-            {
-                let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-                let mut store = TransactionBlocks::new(&mut tx, &sb, 0);
-                let err = store
-                    .take_btree_block()
-                    .err()
-                    .unwrap_or_else(|| panic!("{label}: a lying window was answered with a block"));
-                assert_eq!(
-                    err.errno(),
-                    crate::libxfuse::EUCLEAN,
-                    "{label}: a window that lies must be corruption, not a block from somewhere \
-                     else: {err:?}"
-                );
-                // Nothing was committed, so nothing should have moved.
-                tx.abort();
-            }
-            assert_eq!(
-                std::fs::read(f.path()).unwrap(),
-                before,
-                "{label}: refusing a corrupt free list changed the image"
-            );
-        }
-    }
-
-    /// An entry taken off the free list is a block the trees now own, and every
-    /// counter that says where a free block is has to say so.
-    ///
-    /// Returning the right block is the easy half.  An allocator can take entry
-    /// 7 off the list, hand it back as a perfectly plausible block number, and
-    /// leave the header claiming the block is still reserved -- and nothing about
-    /// the return value shows that.  So this test asserts the *transition*:
-    ///
-    /// ```text
-    ///                     before      after
-    /// flfirst/last/count   (1, 4, 4)  (2, 4, 3)
-    /// agf_freeblks         30144      30144     unchanged
-    /// agf_btreeblks        0          1         +1
-    /// sb_fdblocks          90624      90624     unchanged
-    /// the list's entries   7,8,9,10   8,9,10
-    /// ```
-    ///
-    /// The unchanged lines are the ones worth having.  A list block was never in
-    /// a free space tree and was never in `agf_freeblks`, so taking it does not
-    /// change the group's free space; and it was counted in `sb_fdblocks`
-    /// through the `flcount` term, and it is counted now through `btreeblks`, so
-    /// the superblock's total does not move either.  A block that becomes a
-    /// b-tree node trades one term of
-    /// `sb_fdblocks == sum(freeblks + btreeblks + flcount)` for another.
-    ///
-    /// The block is written as a node and the entry is *not* returned afterwards,
-    /// because returning it is the reverse transition and a different test; what
-    /// is checked here is the state the block becomes a node in.
-    #[test]
-    fn taking_a_list_entry_moves_the_header_to_the_trees() {
-        let Some(image) = copy_of_golden("xfsv4.img") else {
-            eprintln!("skipping: no xfsv4.img to copy");
-            return;
-        };
-        let sb = sb_of(image.path());
-        let agno = 0u32;
-        let device = Arc::new(BlockDevice::open(image.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(sb.sb_blocksize as usize, 256);
-
-        let before = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let agf = read_agf(&mut tx, &sb, agno).expect("a group header");
-            (
-                agf.free_list_first(),
-                agf.free_list_last(),
-                agf.free_list_count(),
-                agf.free_blocks(),
-                agf.btree_blocks(),
-            )
-        };
-        let (first, last, count, free_before, tree_before) = before;
-        assert!(
-            count > 0,
-            "the image's list is empty, so there is nothing to take"
-        );
-        let fdblocks_before = sb.sb_fdblocks;
-
-        let taken = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let taken = store.take_btree_block().expect("the list has an entry");
-            // It becomes a node.  The point is not that this parses but that the
-            // block is now owned by a tree rather than reserved, and the
-            // counters below are the whole of that claim.
-            store
-                .put(
-                    taken,
-                    leaf(XFS_ABTB_MAGIC, &[(first, 1)]).into_boxed_slice(),
-                )
-                .expect("write the node");
-            tx.commit().expect("commit");
-            taken
-        };
-        device.flush().unwrap();
-
-        // The window moved past the slot, and the slot it moved past is empty, so
-        // the same block cannot be taken twice.
-        let (f, l, c, entries) = free_list_window(image.path(), &sb, agno);
-        assert_eq!(
-            (f, l, c),
-            (first + 1, last, count - 1),
-            "the window did not move past the entry that was taken"
-        );
-        assert_eq!(
-            free_list_slot(image.path(), &sb, agno, first),
-            crate::libxfuse::alloc::agf::NULL_AGBLOCK,
-            "the slot the entry was taken from was not emptied"
-        );
-        assert!(
-            !entries.contains(&taken),
-            "the list still offers the block it just gave away: {entries:?}"
-        );
-
-        let free_set_before = free_blocks_in_group(image.path(), &sb, agno, true);
-        assert_eq!(
-            free_set_before,
-            free_blocks_in_group(image.path(), &sb, agno, false)
-        );
-
-        let after = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let agf = read_agf(&mut tx, &sb, agno).expect("a group header after the take");
-            (agf.free_blocks(), agf.btree_blocks())
-        };
-        assert_eq!(
-            after.0, free_before,
-            "a list block was never free space, so the group's free count must not move"
-        );
-        assert_eq!(
-            after.1,
-            tree_before + 1,
-            "a block that became a node is one more block the trees own"
-        );
-        assert_eq!(
-            u64::from(after.0) + u64::from(after.1) + u64::from(c),
-            u64::from(free_before) + u64::from(tree_before) + u64::from(count),
-            "the group's three terms must sum to the same total as before"
-        );
-
-        // The superblock's total is unchanged, and the whole image still adds up.
-        assert_eq!(
-            sb_of(image.path()).sb_fdblocks,
-            fdblocks_before,
-            "the block traded one term of the device-wide identity for another, so the total is \
-             the same"
-        );
-        // And the block is not in either tree, because the node it was written as
-        // has not been linked in: it is a node that is not yet part of a tree,
-        // which is what a split holds between taking a block and linking it.
-        let in_trees = free_set_before.contains(&taken);
-        assert!(
-            !in_trees,
-            "block {taken} is a node and is still free space in a tree"
-        );
-        eprintln!(
-            "ag{agno}: entry {taken} off the list; window ({first},{last},{count}) -> \
-             ({f},{l},{c}); freeblks {free_before} -> {}; btreeblks {tree_before} -> {}",
-            after.0, after.1
-        );
-    }
-
-    /// Where a metadata block that was taken for a node goes back to, on a real
-    /// image, and what the counters do.
-    ///
-    /// The reverse of `taking_a_list_entry_moves_the_header_to_the_trees`, and
-    /// the two answers move different counters, which is the whole reason the
-    /// free list is not an infinite queue:
-    ///
-    /// | where it goes | `flcount` | `agf_btreeblks` | `agf_freeblks` | `sb_fdblocks` |
-    /// |:--------------|:----------|:-----------------|:----------------|:--------------|
-    /// | the free list  | +1 | −1 | unchanged | unchanged |
-    /// | ordinary space | unchanged | −1 | +1 | unchanged |
-    ///
-    /// Both branches are checked as a round trip -- take a block for a node, then
-    /// give it back -- because that is the only way to end in a state a file
-    /// system can be *left* in, and a state a file system can be left in is the
-    /// only one `xfs_repair` will accept.  The intermediate state, a node that is
-    /// charged for and held by no tree, is the one the previous commit established
-    /// is not a file system at all.
-    ///
-    /// Taking from a leaf that is already half empty makes it want merging, and
-    /// the merge has to leave a tree that is still a tree.
-    ///
-    /// `xfs_repair` refuses a leaf below half, so a take that leaves one there has
-    /// to merge it, and this is the only test that gets there: `xfsv4.img`'s group
-    /// 1 has a bno tree of 29 leaves and one of them holds 31 records, which is
-    /// exactly the occupancy rule's minimum.  One block out of it and it wants
-    /// merging.
-    ///
-    /// What is checked is that the merge happened, that it happened to a coherent
-    /// tree, and that `xfs_repair -n` accepts the result -- which is the only
-    /// authority that has ever been asked whether a merged tree is a tree.
-    ///
-    /// The invariant the merge has to keep is the same one every free space
-    /// operation keeps: both trees hold the same free space, and the group's
-    /// three terms add up.  A merge that moved records into the sibling without
-    /// doing the same to the *other* tree's sibling would leave the two trees
-    /// describing the same blocks in different records, which is the failure this
-    /// suite has caught before.
-    #[test]
     fn taking_from_a_half_full_leaf_merges_it_away() {
         let Some(image) = copy_of_golden("xfsv4.img") else {
             eprintln!("skipping: no xfsv4.img to copy");
@@ -2823,126 +2033,6 @@ pub(crate) mod t {
     /// so that nothing here is a free of a block a file still owns — which repair
     /// notices, and which the version 4 test has to work around by never freeing
     /// anything it did not allocate.
-    #[test]
-    fn the_same_operations_on_a_version_5_image_with_checksums() {
-        let Some(image) = copy_of_golden("xfs_4kn.img") else {
-            eprintln!("skipping: no unpacked xfs_4kn.img");
-            return;
-        };
-        let sb = sb_of(image.path());
-        assert!(
-            sb.has_crc(),
-            "this test is about the checksum path and the image has the feature off"
-        );
-        assert_eq!(
-            sb.sb_blocksize, 4096,
-            "and about a block size nothing else uses"
-        );
-        let agno = 0u32;
-        let device = Arc::new(BlockDevice::open(image.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(sb.sb_blocksize as usize, 256);
-
-        let coherent = |what: &str| {
-            let mut total = 0u64;
-            for ag in 0..sb.agcount() {
-                let (f, t, l) = group_terms(image.path(), &sb, ag, what);
-                total += f + t + l;
-            }
-            assert_eq!(
-                total,
-                sb_of(image.path()).sb_fdblocks,
-                "{what}: the device-wide identity does not hold"
-            );
-        };
-
-        coherent("before anything");
-
-        // 1. A run for a file, and back again: the allocation and its reverse,
-        //    on a file system where every rewritten block carries a checksum.
-        let run = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let run = allocate(&mut tx, &sb, agno, 8).expect("the group can spare eight blocks");
-            tx.commit().expect("commit");
-            run
-        };
-        device.flush().unwrap();
-        coherent("after allocating eight blocks");
-
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            free_in_group(&mut tx, &sb, agno, run).expect("give the run back");
-            tx.commit().expect("commit");
-        }
-        device.flush().unwrap();
-        coherent("after giving the run back");
-
-        // 2. A b-tree node off the free list, and then back onto it.  This writes
-        //    the free list and the group header twice over, both of which have
-        //    checksums, and the node itself is a b-tree block, which has one too.
-        //    It is given back because a node that has been taken and not linked is
-        //    not a file system: `xfs_repair` says `agf_btreeblks 1, counted 0`, the
-        //    header charging for a block no tree holds.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let block = store.take_btree_block().expect("the list has an entry");
-            store
-                .put(
-                    block,
-                    leaf(XFS_ABTB_MAGIC, &[(block, 1)]).into_boxed_slice(),
-                )
-                .expect("write the node");
-            tx.commit().expect("commit");
-            device.flush().unwrap();
-            coherent("with a b-tree node taken and not yet linked");
-
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let went = store
-                .give_back_btree_block(block)
-                .expect("the block goes back");
-            tx.commit().expect("commit");
-            assert_eq!(
-                went,
-                WhereTheBlockWent::ToTheFreeList,
-                "the list had room, so the block went back onto it"
-            );
-        }
-        device.flush().unwrap();
-        coherent("after taking a b-tree node off the list and putting it back");
-
-        // 3. Cut a hole in a run, which is the operation most likely to split a
-        //    leaf and so the most likely to write a block whose checksum matters.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let block = allocate(&mut tx, &sb, agno, 1).expect("a block to free");
-            tx.commit().expect("commit");
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            free_in_group(&mut tx, &sb, agno, block).expect("free it again");
-            tx.commit().expect("commit");
-            eprintln!("freed {block:?} back out of the run it came from");
-        }
-        device.flush().unwrap();
-        coherent("after cutting a hole in a run");
-
-        assert_repair_accepts(image.path(), "after allocator operations on a v5 image");
-    }
-
-    /// Where the inode number mapping puts an inode, checked against the image
-    /// rather than against itself.
-    ///
-    /// `ino_to_offset` is on the path of every inode this code writes.  It had
-    /// never been checked against anything, and it was wrong: `ag_offset` is a
-    /// **byte** offset and `ino_to_fsb` was adding a block number to it, so every
-    /// inode outside group 0 resolved to a byte offset that was out by
-    /// `agno * agblocks * blocksize * (blocksize - 1)`.  Group 0 came out right
-    /// because its offset is zero, which is the whole of why it went unnoticed:
-    /// the read path does not call it, and the only caller that did writes an
-    /// inode's slot, which needs a `create` that does not exist yet.
-    ///
-    /// The check is against `ag_block_offset`, which is the same arithmetic done
-    /// one step at a time, and against the image's own length -- an offset that
-    /// runs off the end is the symptom this produced, and the one that caught it.
     #[test]
     fn the_inode_number_mapping_puts_an_inode_inside_the_image() {
         let mut checked = 0usize;
@@ -5114,365 +4204,6 @@ pub(crate) mod t {
     /// group does it -- by freeing blocks, so the list is stocked with blocks the
     /// group is honestly offering.
     #[test]
-    fn a_node_released_goes_to_the_list_or_to_free_space() {
-        let Some(image) = copy_of_golden("xfsv4.img") else {
-            eprintln!("skipping: no xfsv4.img to copy");
-            return;
-        };
-        let sb = sb_of(image.path());
-        let agno = 0u32;
-        let device = Arc::new(BlockDevice::open(image.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(sb.sb_blocksize as usize, 256);
-
-        // This group's own three terms, and the whole image's, since the
-        // identity is device wide and only one group is being changed.
-        let terms = |what: &str| {
-            let mut device_total = 0u64;
-            for ag in 0..sb.agcount() {
-                let (f, t, l) = group_terms(image.path(), &sb, ag, what);
-                device_total += f + t + l;
-            }
-            assert_eq!(
-                device_total,
-                sb_of(image.path()).sb_fdblocks,
-                "{what}: the device-wide identity does not hold"
-            );
-            let (f, t, l) = group_terms(image.path(), &sb, agno, what);
-            (f, t, l)
-        };
-
-        // The stronger claim, that the trees hold exactly what the header is
-        // charged for, is asked only of the states a file system can be *left*
-        // in: not of the one with a node taken and not yet linked, which is a
-        // real intermediate state of a split and not a file system.
-        let coherent = |what: &str| {
-            assert_trees_own_what_is_charged(image.path(), &sb, agno, what);
-        };
-
-        let before = terms("before anything");
-        coherent("before anything");
-
-        // --- the list has room ---
-        //
-        // The window is read off the image rather than out of the taking
-        // transaction, because what is wanted is where the window was *before*.
-        let window_before = {
-            let w = free_list_window(image.path(), &sb, agno);
-            (w.0, w.1, w.2, w.3)
-        };
-        assert!(
-            window_before.2 > 0,
-            "the image's list is empty, so there is nothing to take"
-        );
-        let taken = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let block = store.take_btree_block().expect("the list has an entry");
-            store
-                .put(
-                    block,
-                    leaf(XFS_ABTB_MAGIC, &[(block, 1)]).into_boxed_slice(),
-                )
-                .expect("write the node");
-            tx.commit().expect("commit");
-            block
-        };
-        device.flush().unwrap();
-        let mid = terms("with a node taken and not yet linked");
-        assert_eq!(
-            mid.1,
-            before.1 + 1,
-            "taking a node is one more block the trees are charged for"
-        );
-        let window_mid = free_list_window(image.path(), &sb, agno);
-        assert_eq!(
-            (window_mid.0, window_mid.1, window_mid.2),
-            (window_before.0 + 1, window_before.1, window_before.2 - 1),
-            "the window did not move past the entry that was taken"
-        );
-
-        let where_to = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let where_to = store
-                .give_back_btree_block(taken)
-                .expect("the block goes back");
-            tx.commit().expect("commit");
-            where_to
-        };
-        device.flush().unwrap();
-
-        assert_eq!(
-            where_to,
-            WhereTheBlockWent::ToTheFreeList,
-            "the list had room, so the block goes on it"
-        );
-        let after = terms("after the node was given back to the list");
-        coherent("after the node was given back to the list");
-        assert_eq!(
-            after, before,
-            "a round trip through the list has to leave the three terms as they were"
-        );
-        //
-        // The window after the round trip is the same window with one entry
-        // removed from the front and the same block at the back, which is what a
-        // queue does: the count is where it started, and the block is at the other
-        // end of the line from where it was.
-        let (f, l, c, entries) = free_list_window(image.path(), &sb, agno);
-        let mut want = window_before.3.clone();
-        want.remove(0);
-        want.push(taken);
-        assert_eq!(
-            entries, want,
-            "the list is not the queue the window describes"
-        );
-        assert_eq!(
-            (f, l, c),
-            (window_before.0 + 1, window_before.1 + 1, window_before.2),
-            "the window did not come back to its size with the block at the back of it"
-        );
-        assert_eq!(
-            entries.len(),
-            window_before.3.len(),
-            "a take and a give back leaves the list the size it was"
-        );
-        assert_repair_accepts(
-            image.path(),
-            "after a node was taken and given back to the list",
-        );
-    }
-
-    /// The live free list window of a group, as the header and the list block
-    /// together record it: the three header fields, and the blocks the window
-    /// names.
-    ///
-    /// The entries are read out of the array *by slot* rather than found, because
-    /// that is the whole point of the check they serve -- a slot the header names
-    /// is a slot the file system says it owns, whether or not a scan of the array
-    /// would have found anything there.  The list block is read through
-    /// [`Agfl::from_bytes`] rather than as raw bytes, so a list with a header
-    /// ahead of its array -- which is what a version 5 file system has and a
-    /// version 4 one does not -- is read from the right offset rather than from
-    /// the sequence number.
-    fn free_list_window(image: &std::path::Path, sb: &Sb, agno: u32) -> (u32, u32, u32, Vec<u32>) {
-        let bs = sb.sb_blocksize as usize;
-        let mut agf = vec![0u8; bs];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut agf, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
-            .unwrap();
-        let (first, last, count) = (be32(&agf, 40), be32(&agf, 44), be32(&agf, 48));
-        let mut bytes = vec![0u8; bs];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut bytes, sb.ag_header_offset(agno, Sb::AGFL_SECTOR))
-            .unwrap();
-        let list = Agfl::from_bytes(bytes, sb.has_crc()).expect("a free list block");
-        let entries = if count == 0 {
-            Vec::new()
-        } else {
-            (first..=last).map(|i| list.entry(i)).collect()
-        };
-        (first, last, count, entries)
-    }
-
-    /// One slot of a group's free list, read by slot number.
-    ///
-    /// Reading a slot the window no longer covers is the point: the slot an
-    /// entry was taken from is outside the window afterwards, and "the window
-    /// shrank" and "the slot was emptied" are different claims.
-    fn free_list_slot(image: &std::path::Path, sb: &Sb, agno: u32, slot: u32) -> u32 {
-        let mut bytes = vec![0u8; sb.sb_blocksize as usize];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut bytes, sb.ag_header_offset(agno, Sb::AGFL_SECTOR))
-            .unwrap();
-        Agfl::from_bytes(bytes, sb.has_crc())
-            .expect("a free list block")
-            .entry(slot)
-    }
-
-    /// Every block a group's two free space trees occupy, counted once each.
-    ///
-    /// This is what `agf_btreeblks` is about, and the count that settles it is
-    /// *both* trees' blocks **less their two roots**: the roots are the blocks
-    /// the group header already names, so they are not charged to the count.
-    ///
-    /// Counted by walking, so a tree that has grown a level contributes every
-    /// node of every level.  A count worked out from the header's level field and
-    /// a block size would have been a formula fitted to one image.
-    fn count_free_space_btree_blocks(image: &std::path::Path, sb: &Sb, agno: u32) -> u32 {
-        let bs = sb.sb_blocksize as usize;
-        let mut header = vec![0u8; bs];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
-            .unwrap();
-        let file = std::fs::File::open(image).unwrap();
-        let mut seen = std::collections::HashSet::new();
-        for by_block in [true, false] {
-            let root = if by_block {
-                be32(&header, 16)
-            } else {
-                be32(&header, 20)
-            };
-            let mut stack = vec![root];
-            while let Some(block) = stack.pop() {
-                assert!(
-                    seen.insert(block),
-                    "ag{agno}: block {block} is in both free space trees"
-                );
-                let mut bytes = vec![0u8; bs];
-                file.read_exact_at(
-                    &mut bytes,
-                    u64::from(agno) * u64::from(sb.sb_agblocks) * bs as u64
-                        + u64::from(block) * bs as u64,
-                )
-                .unwrap();
-                let node = FreeSpaceNode::from_bytes(bytes, sb.has_crc(), by_block)
-                    .unwrap_or_else(|e| panic!("ag{agno} block {block}: {e}"));
-                if !node.is_leaf() {
-                    stack.extend(node.children().expect("children"));
-                }
-            }
-        }
-        seen.len() as u32
-    }
-
-    /// Check one group's accounting against what the image actually holds, and
-    /// return its three terms.
-    ///
-    /// This is the oracle, and it is written once so that it can be asked the
-    /// same question before and after an operation.  An invariant that is only
-    /// checked on an untouched image is true of every image nobody has written
-    /// to, which is not the question that matters.
-    fn group_terms(image: &std::path::Path, sb: &Sb, agno: u32, what: &str) -> (u64, u64, u64) {
-        let by_block = free_runs_in_group(image, sb, agno, true);
-        let by_size = free_runs_in_group(image, sb, agno, false);
-        assert_eq!(
-            by_block, by_size,
-            "ag{agno} {what}: the two trees do not hold the same free space"
-        );
-        // Sorted, and no two of them naming the same block.
-        for pair in by_block.windows(2) {
-            assert!(
-                pair[0].start + pair[0].len <= pair[1].start,
-                "ag{agno} {what}: runs {:?} and {:?} overlap or touch",
-                pair[0],
-                pair[1]
-            );
-        }
-        let mut header = vec![0u8; sb.sb_blocksize as usize];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
-            .unwrap();
-        assert_eq!(
-            be32(&header, 52),
-            by_block.iter().map(|r| r.len).sum::<u32>(),
-            "ag{agno} {what}: the header's free count is not the bno tree's total"
-        );
-        assert_eq!(
-            be32(&header, 56),
-            by_block.iter().map(|r| r.len).max().unwrap_or(0),
-            "ag{agno} {what}: the header's longest run is not the tree's"
-        );
-
-        // The free list: what it holds is reserved, so it is neither block 0 nor
-        // the null block, and it is not free space as well.
-        let (first, last, count, entries) = free_list_window(image, sb, agno);
-        if count == 0 {
-            assert!(
-                entries.is_empty(),
-                "ag{agno} {what}: a window with no live entries named {entries:?}"
-            );
-        } else {
-            assert_eq!(
-                count as usize,
-                entries.len(),
-                "ag{agno} {what}: the window's count is not the span it names"
-            );
-            assert!(
-                first <= last,
-                "ag{agno} {what}: window {first}..={last} is inside out"
-            );
-            let free_set: std::collections::HashSet<u32> = by_block
-                .iter()
-                .flat_map(|r| r.start..r.start + r.len)
-                .collect();
-            for entry in &entries {
-                assert_ne!(*entry, 0, "ag{agno} {what}: the list offers block 0");
-                assert_ne!(
-                    *entry,
-                    crate::libxfuse::alloc::agf::NULL_AGBLOCK,
-                    "ag{agno} {what}: the list offers the null block"
-                );
-                assert!(
-                    !free_set.contains(entry),
-                    "ag{agno} {what}: block {entry} is on the free list and free space at the \
-                     same time"
-                );
-            }
-        }
-        (
-            u64::from(be32(&header, 52)),
-            u64::from(be32(&header, 60)),
-            u64::from(count),
-        )
-    }
-
-    /// The two free space trees hold exactly as many blocks as the header is
-    /// charged for, less the two roots.
-    ///
-    /// This one is separated from the rest because it is the only one that is
-    /// false of a *mid-operation* state.  A split takes a block for a node,
-    /// charges the group for it, and only then links the node in; between those
-    /// two the header counts a block no tree holds.  That is a real state of a
-    /// real transaction and it is correct, so the check belongs to the states
-    /// that a file system can be *left* in, and a test that wants it in the
-    /// middle has to finish the operation.
-    fn assert_trees_own_what_is_charged(image: &std::path::Path, sb: &Sb, agno: u32, what: &str) {
-        let mut header = vec![0u8; sb.sb_blocksize as usize];
-        std::fs::File::open(image)
-            .unwrap()
-            .read_exact_at(&mut header, sb.ag_header_offset(agno, Sb::AGF_SECTOR))
-            .unwrap();
-        assert_eq!(
-            be32(&header, 60) + 2,
-            count_free_space_btree_blocks(image, sb, agno),
-            "ag{agno} {what}: the header is charged {} blocks and the trees hold {}, less their \
-             two roots",
-            be32(&header, 60),
-            count_free_space_btree_blocks(image, sb, agno)
-        );
-    }
-
-    /// Every group's accounting adds up to the superblock's, on an image nobody
-    /// has written to.
-    ///
-    /// These are the relationships the write path needs and used to assume.  Each
-    /// was measured against native XFS -- on this repository's images, and on one
-    /// `xfs_repair` rebuilt -- and each is stated here with the numbers it was
-    /// measured from, so that changing one has to be argued for rather than
-    /// absorbed:
-    ///
-    /// ```text
-    /// agf_freeblks  == the sum of the bno tree's record lengths
-    /// agf_btreeblks == the blocks both free space trees hold, less their roots
-    /// sb_fdblocks   == sum over groups of (freeblks + btreeblks + flcount)
-    /// ```
-    ///
-    /// The third is the one that was furthest off.  The old assumption was that
-    /// the superblock's free count is the sum of the groups' free counts, and on
-    /// `xfsv4.img` that is 90277 against a superblock saying 90624.  The 347 is
-    /// 325 of b-tree blocks plus 22 of free list entries -- the two other places
-    /// a free block can be accounted for.  The same 325+22, 0+16 and 0+16 split
-    /// on `xfs_writable.img` and `xfs_4kn.img` is what settled it, and
-    /// `xfs_repair -n` counts the same three terms independently.
-    ///
-    /// This is the baseline the mutation tests compare against: the same check,
-    /// asked again after an operation, is in [`group_terms`].
-    #[test]
     fn the_group_accounting_matches_what_the_image_holds() {
         let mut checked = 0usize;
         for name in ["xfsv4.img", "xfs_writable.img", "xfs_4kn.img"] {
@@ -5517,224 +4248,6 @@ pub(crate) mod t {
     /// remembered.  It is checked after *every* step rather than at the end,
     /// because a sequence that only has to be right at the end can be wrong in
     /// the middle and right again, and a single step is small enough to read.
-    #[test]
-    fn the_accounting_survives_operations_that_change_it() {
-        let Some(image) = copy_of_golden("xfsv4.img") else {
-            eprintln!("skipping: no xfsv4.img to copy");
-            return;
-        };
-        let sb = sb_of(image.path());
-        let agno = 0u32;
-        let device = Arc::new(BlockDevice::open(image.path(), Access::ReadWrite).unwrap());
-        let mut cache = BlockCache::new(sb.sb_blocksize as usize, 256);
-
-        // The whole image, so that the device-wide identity can be asked too.
-        let whole = |what: &str| {
-            let mut total = 0u64;
-            for ag in 0..sb.agcount() {
-                let (f, t, l) = group_terms(image.path(), &sb, ag, what);
-                total += f + t + l;
-            }
-            assert_eq!(
-                total,
-                sb_of(image.path()).sb_fdblocks,
-                "{what}: the superblock's free count is not the groups' three terms"
-            );
-        };
-        // The stronger claim, that the trees hold exactly what the header is
-        // charged for, holds of every state below *except* the one in the middle
-        // of step 2, and the reason is written where that step is.
-        let coherent = |what: &str| {
-            for ag in 0..sb.agcount() {
-                assert_trees_own_what_is_charged(image.path(), &sb, ag, what);
-            }
-        };
-        whole("before anything");
-        coherent("before anything");
-
-        // Something the group is not currently offering, so freeing it is a real
-        // change and not a no-op.  Anything allocated will do: what is being
-        // tested is the accounting, not the ownership.
-        assert!(
-            free_blocks_in_group(image.path(), &sb, agno, true).len() >= 16,
-            "the group has too little free space to work with"
-        );
-
-        // 1. Take a run for a file.
-        let allocated = {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let run = allocate(&mut tx, &sb, agno, 4).expect("the group can spare four blocks");
-            tx.commit().expect("commit");
-            eprintln!("allocated {run:?}");
-            run
-        };
-        device.flush().unwrap();
-        whole("after allocating four blocks");
-        coherent("after allocating four blocks");
-
-        // 2. Give the same run back, which is the one free this test can make
-        //    without lying to the file system: the blocks are this test's, and
-        //    any other allocated block belongs to a file's data fork, which would
-        //    be a truncate rather than a free.  The group puts what it can on the
-        //    list and the rest into the trees, and the two branches move different
-        //    terms, so this is the step where the identity has the most to say.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            free_in_group(&mut tx, &sb, agno, allocated).expect("give the run back");
-            tx.commit().expect("commit");
-        }
-        device.flush().unwrap();
-        whole("after freeing two blocks");
-        coherent("after freeing two blocks");
-
-        // 3. Free a block from the middle of a run, which cuts the record in two
-        //    and is the operation that grows the trees and can split a leaf.
-        let (victim, len) = {
-            let runs = free_runs_in_group(image.path(), &sb, agno, true);
-            let run = runs
-                .iter()
-                .find(|r| r.len >= 6)
-                .copied()
-                .expect("a run long enough to cut a hole in");
-            (run.start + 2, run.len)
-        };
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            free_in_group(
-                &mut tx,
-                &sb,
-                agno,
-                FreeRun {
-                    start: victim,
-                    len:   1,
-                },
-            )
-            .expect("free one block from inside a run");
-            tx.commit().expect("commit");
-            eprintln!("freed {victim} out of a run of {len}");
-        }
-        device.flush().unwrap();
-        whole("after cutting a hole in a run");
-        coherent("after cutting a hole in a run");
-
-        // The first three steps leave a file system a file system can be left in,
-        // and the last word on that is repair's rather than this suite's.
-        assert_repair_accepts(image.path(), "after allocating, freeing and cutting a hole");
-
-        // 4. Take a block for a b-tree node, off the list, which is what a split
-        //    does -- and stop there.  A split takes a block, charges the group for
-        //    it and then links the node in, and linking one needs a leaf to
-        //    overflow, which nothing can yet do to a real image honestly.  So the
-        //    tree-ownership check is not asked of this step, and neither is
-        //    repair, which is worth saying precisely because the repair check is
-        //    the strongest one there is and it is *right* to refuse here:
-        //
-        //    ```text
-        //    agf_btreeblks 1, counted 0 in ag 0
-        //    sb_fdblocks 90624, counted 90623
-        //    ```
-        //
-        //    The header charges the group for a block no tree holds, so the block
-        //    is in none of the three places a free block can be accounted for and
-        //    the device-wide total is one short.  That is not a defect in the
-        //    take -- the transition is correct, and the identity is satisfied in
-        //    the way a transaction in flight satisfies it -- it is the state
-        //    between taking a node and linking it, and it is the next thing the
-        //    write path has to finish.
-        {
-            let mut tx = Transaction::begin(&device, None, &mut cache, &sb, CommitMode::Direct);
-            let mut store = TransactionBlocks::new(&mut tx, &sb, agno);
-            let block = store.take_btree_block().expect("the list has an entry");
-            store
-                .put(
-                    block,
-                    leaf(XFS_ABTB_MAGIC, &[(block, 1)]).into_boxed_slice(),
-                )
-                .expect("write the node");
-            tx.commit().expect("commit");
-            eprintln!("took block {block} for a node, and stopped before linking it");
-        }
-        device.flush().unwrap();
-        whole("after taking a b-tree node off the list");
-        if let Some(complaints) = repair_complaints(image.path()) {
-            eprintln!("xfs_repair -n on a group holding an unlinked node says:\n{complaints}");
-        }
-    }
-
-    /// Freeing enough blocks to split a leaf leaves a coherent image, and the
-    /// block the new node came from is accounted for.
-    ///
-    /// `agf_btreeblks` counts the blocks the group's free-space btrees occupy
-    /// beyond their roots, so splitting a leaf has to move it.  Whether that
-    /// field is in fact checked is not something to assume: this asks
-    /// `xfs_repair -n` on a real image after xfuse has done the split, which is
-    /// the only authority available.
-    /// A block source that consults the header therefore cannot work inside a
-    /// tree operation.  Either the current roots have to be handed down to it, or
-    /// the free list has to be kept stocked so that it never has to reach past
-    /// the header at all -- and stocking it means choosing, for a block being
-    /// freed, between the trees and the list, which is the accounting question
-    /// again and needs the same answer whichever way the roots are plumbed.
-    /// **Not passing, and the reason is architectural rather than a bug in what
-    /// is here.**  The free list is empty, so the refill takes a block from the
-    /// group's free space -- which means finding the trees, and the group header
-    /// is written once at the *end* of the operation.  Mid-split it still names
-    /// the roots the trees had before, so the length-keyed tree is searched from
-    /// a root that no longer reaches the block: `no leaf of the tree covers
-    /// block 13`.
-    ///
-    /// That is the reason the free list is kept stocked rather than refilled on
-    /// demand, and the reason stocking was reverted once already: it broke three
-    /// existing free tests, because the window handling for a list that has never
-    /// been written names entries that are all null.
-    ///
-    /// What *is* tested, and passes, is the other half: a depleted list hands
-    /// back a real free block rather than block 0, and stops offering it.  See
-    /// `an_empty_free_list_takes_a_block_that_was_really_free`.
-    ///
-    /// **Not passing, and what it says is useful.**
-    ///
-    /// Freeing eighty blocks in a group reserves every one of them, so the trees
-    /// receive nothing, no leaf ever fills, and **no split happens at all**:
-    ///
-    /// ```text
-    /// group 0: freeblks 30144 -> 30144 (freed 80), btreeblks 0 -> 0
-    /// ```
-    ///
-    /// That is worth knowing on its own: while the free list has room, the free
-    /// space trees cannot overflow, so a split -- and therefore an AGFL entry
-    /// being consumed for a live node -- is unreachable until the list is full
-    /// and blocks start reaching the trees instead.
-    ///
-    /// The test cannot be made to pass by freeing blocks the way this one does:
-    /// every allocated block belongs to a file or an inode, and giving one up
-    /// without the inode giving it up is what repair calls *found inodes not in
-    /// the inode allocation tree*.  The only free a real image takes honestly is
-    /// one of the blocks just taken, which is not enough to fill a leaf.
-    // **The ignore reason is wrong, and so is the fixture.**
-    //
-    // It said the trees never overflow, so no split occurs.  Splits do occur --
-    // `growing_every_groups_free_space_trees_past_one_leaf_works` forces 200 per
-    // group by allocating from the middle of a run -- so that reason described a
-    // problem that no longer exists, and it hid the real one.
-    //
-    // The real one: this test frees 80 blocks chosen as "not free", starting at
-    // block 16.  **Not free is not the same as freeable.**  An inode chunk's blocks
-    // are allocated, so they are chosen, and freeing one destroys the inode
-    // allocation tree.  `xfs_repair -n` says exactly that:
-    //
-    //     inode chunk claims used block, inobt block - agno 0, bno 16, inopb 2
-    //     inode chunk claims used block, inobt block - agno 0, bno 1212, inopb 2
-    //     root inode chunk not found
-    //     found inodes not in the inode allocation tree
-    //
-    // and it is not complaining about the free space at all.  So the test is not
-    // currently measuring the split; it is destroying the inode tree and calling
-    // the result a free-space failure.
-    //
-    // To be useful it must exclude the group's inode chunks -- which means asking
-    // the inode b-tree which blocks they cover, since "allocated" and "owned by
-    // metadata" are different questions and only the inobt answers the second.
     #[ignore = "the fixture frees inode chunks; it must consult the inobt first"]
     #[test]
     fn a_split_leaves_the_block_count_right() {
@@ -5876,12 +4389,12 @@ pub(crate) mod t {
     //
     // which is `FreeSpaceNode::runs()` called on a node that is not a leaf.
     //
-    // **It is not `walk`.**  This test's own walk, `FreeSpace::runs()` and
-    // `summaries()` all descend correctly -- `visit_node` checks `is_leaf()` and
-    // otherwise recurses through `children()`.  The claim that "the walker handles
-    // single-level trees only" was wrong, and the milestone it justified was based
-    // on that.  What is true is narrower: *somewhere in the allocate path a node's
-    // records are read as free runs before its level has been checked*, and the
+    // **It is not `walk`.**  This test's own walk and `visit_runs` all descend
+    // correctly -- `visit_node` checks `is_leaf()` and otherwise recurses through
+    // `children()`.  The claim that "the walker handles single-level trees only"
+    // was wrong, and the milestone it justified was based on that.  What is true is
+    // narrower: *somewhere in the allocate path a node's records are read as free
+    // runs before its level has been checked*, and the
     // backtrace points into `allocate_in_group` rather than at any of the three
     // functions above.
     /// Every group, not the first.

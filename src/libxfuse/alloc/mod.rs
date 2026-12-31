@@ -39,11 +39,12 @@
 //!
 //! | Module | What it is |
 //! |:-------|:-----------|
+//! | [`ag_space`] | both free space btrees and the free list, loaded and edited as one |
 //! | [`agf`] | the group file: the group's size, its free space, and where that free space is indexed |
 //! | [`agi`] | the group inode header: how many inodes the group has and how many are free |
 //! | [`inobt`] | the b-tree of inode numbers the group has used |
 //! | [`agfl`] | the group free list: a small, pre-extracted supply of free blocks |
-//! | [`free_space`] | the btrees the group's free space is indexed in, one node of them |
+//! | [`free_space`] | one node of either free space btree: read side and node editing |
 //! | [`allocator`] | handing out blocks out of a group, through a transaction |
 //!
 //! # Why a group has two free space indexes
@@ -60,27 +61,26 @@
 //!
 //! 1. Choose a group.  A group that cannot satisfy the request from its
 //!    [`agf::Agf::longest_free`] is skipped without being read any further.
-//! 2. Take blocks from the group's free list
-//!    ([`agfl::Agfl`]).  This is a flat array, so it is cheap, and the group
-//!    header's window says which part of it is live.
-//! 3. If the free list cannot supply the blocks, refill it from the free space
-//!    btree: walk the btree for a run that is long enough, take the blocks out
-//!    of that run in the btree, and put them in the free list.
-//! 4. Move the window in the group header, and write the group header and the
-//!    free list through the transaction.
+//! 2. Take blocks from the group's free space: load the group's two free space
+//!    btrees and free list into [`ag_space::AgSpace`], find the smallest free
+//!    run that is large enough, take its start blocks out of both trees, and
+//!    write the changed blocks back through [`ag_space::AgSpace::commit`].
+//! 3. Move the window in the group header, and write the group header through
+//!    the transaction.
 //!
-//! Steps 2 and 4 are what the free list is *for*: they turn "search a btree"
-//! into "move three fields".  A group whose free list is empty still works; it
-//! just has to do step 3 first, which is the common case after a file system
-//! has been filled and emptied a few times.
+//! The free list ([`agfl::Agfl`]) is a reserve for the btrees: it is refilled
+//! below four spare blocks and drained above twelve.  A group whose free list
+//! is empty still works; it just takes directly from the trees instead.
+//!
+//! Steps 1-3 are what the group header's accounting is for: every free block is
+//! counted in exactly one of `freeblks`, `btreeblks`, or `flcount`, and
+//! `sb_fdblocks` equals the sum of those three over all groups.
 //!
 //! # What this module does not do yet
 //!
-//! Freeing a block is not here.  Returning blocks to a group means editing the
-//! free space btree -- inserting a run, merging it with its neighbours, and
-//! correcting the group's count and longest-run summaries -- and that belongs
-//! with the operations that actually free blocks, rather than being written
-//! before anything calls it.
+//! Root collapse -- a tree that loses a level when its root is left with one
+//! child -- remains unimplemented, and nothing here reaches it: collapse needs
+//! a tree to shrink, and no operation available here grows one smaller.
 
 /// Make a golden image available unpacked, and say where it is.
 ///
