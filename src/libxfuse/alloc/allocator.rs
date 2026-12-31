@@ -1124,7 +1124,9 @@ pub fn free_in_group(
         ));
     }
     if u64::from(run.start) + u64::from(run.len) > u64::from(sb.sb_agblocks) {
-        return Err(FsError::corrupt(format!("{run:?} runs past the end of its group")));
+        return Err(FsError::corrupt(format!(
+            "{run:?} runs past the end of its group"
+        )));
     }
     let mut space = AgSpace::load(transaction, sb, agno)?;
     let added = space.free(run)?;
@@ -1220,8 +1222,8 @@ pub(crate) mod t {
 
     use byteorder::{BigEndian, ByteOrder};
 
-    use super::super::agf::Agf;
     use super::{
+        super::agf::Agf,
         allocate,
         allocate_from,
         allocate_in_group,
@@ -1615,7 +1617,9 @@ pub(crate) mod t {
         };
 
         // Every other block of it, in an order that jumps about.
-        let odd: Vec<u32> = (0..3000).map(|i| taken.start + 2 * (i * 7 % 3000)).collect();
+        let odd: Vec<u32> = (0..3000)
+            .map(|i| taken.start + 2 * (i * 7 % 3000))
+            .collect();
         let free = |cache: &mut BlockCache, blocks: &[u32]| {
             for &start in blocks {
                 let mut tx = Transaction::begin(&device, None, cache, &sb, CommitMode::Direct);
@@ -1629,7 +1633,10 @@ pub(crate) mod t {
         let (levels, listed) = state();
         let h = std::fs::read(image.path()).unwrap();
         let at = sb.ag_header_offset(agno, Sb::AGF_SECTOR) as usize;
-        eprintln!("DBG agno {agno} taken {taken:?} hdr {:?}", (0..16).map(|i| be32(&h, at + 4 * i)).collect::<Vec<_>>());
+        eprintln!(
+            "DBG agno {agno} taken {taken:?} hdr {:?}",
+            (0..16).map(|i| be32(&h, at + 4 * i)).collect::<Vec<_>>()
+        );
         assert!(levels >= 3, "the tree did not grow: {levels} levels");
         assert!(listed <= 12, "{listed} blocks on the free list");
         // The other half belongs to nothing yet, so only the accounting that
@@ -6312,7 +6319,6 @@ pub(crate) mod t {
         // are freed and put on the list, which is the first row of the
         // transition table.
     }
-
 
     /// Overflowing a leaf, so that a split has to take a node from the list.
     ///

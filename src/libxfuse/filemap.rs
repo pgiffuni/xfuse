@@ -90,11 +90,7 @@ fn zero_blocks(tx: &mut Transaction<'_>, sb: &Sb, fsb: u64, count: u64) -> FsRes
 }
 
 impl FileMap {
-    pub fn load(
-        tx: &mut Transaction<'_>,
-        raw: &RawDinode,
-        xfs_ino: u64,
-    ) -> FsResult<Self> {
+    pub fn load(tx: &mut Transaction<'_>, raw: &RawDinode, xfs_ino: u64) -> FsResult<Self> {
         let (extents, nodes) = match raw.format() {
             FORMAT_EXTENTS => (
                 raw.core_extents()
@@ -282,10 +278,10 @@ impl FileMap {
 
     fn merge_neighbours(&mut self) {
         self.extents.dedup_by(|next, prev| {
-            let joins = prev.br_startoff + prev.br_blockcount == next.br_startoff &&
-                prev.br_startblock + prev.br_blockcount == next.br_startblock &&
-                prev.br_flag == next.br_flag &&
-                prev.br_blockcount + next.br_blockcount <= MAX_EXTENT;
+            let joins = prev.br_startoff + prev.br_blockcount == next.br_startoff
+                && prev.br_startblock + prev.br_blockcount == next.br_startblock
+                && prev.br_flag == next.br_flag
+                && prev.br_blockcount + next.br_blockcount <= MAX_EXTENT;
             if joins {
                 prev.br_blockcount += next.br_blockcount;
             }
@@ -421,10 +417,7 @@ impl FileMap {
                 ptrs: leaf_fsb,
             };
             let block = if sb.has_crc() {
-                node.to_bytes(
-                    &BtreeLblockHdr::for_single_leaf(at, xfs_ino, sb.uuid()),
-                    bs,
-                )
+                node.to_bytes(&BtreeLblockHdr::for_single_leaf(at, xfs_ino, sb.uuid()), bs)
             } else {
                 node.to_bytes_v4(BMBT_NULL_PTR, BMBT_NULL_PTR, bs)
             };

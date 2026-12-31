@@ -920,7 +920,12 @@ fn growing_writes_are_visible_and_keep_their_order() {
     with_rw_mount_at(&image, "staged", |mnt| {
         let mut f = open_rw(&mnt.join("files/hello.txt"));
         f.set_len(0).unwrap();
-        for (offset, byte, len) in [(4, b'x', 4), (0, b'a', 2000), (700, b'b', 100), (0, b'c', 8)] {
+        for (offset, byte, len) in [
+            (4, b'x', 4),
+            (0, b'a', 2000),
+            (700, b'b', 100),
+            (0, b'c', 8),
+        ] {
             f.seek(SeekFrom::Start(offset)).unwrap();
             f.write_all(&vec![byte; len]).unwrap();
         }

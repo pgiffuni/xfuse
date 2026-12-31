@@ -89,8 +89,8 @@ impl BlockState {
 
 #[derive(Debug)]
 struct CachedBlock {
-    state: BlockState,
-    data:  Vec<u8>,
+    state:      BlockState,
+    data:       Vec<u8>,
     /// Offset of the CRC field within the block, for version 5 file systems.
     /// `None` for blocks that do not carry a checksum (version 4) or whose
     /// checksum offset is not known to this writer.
@@ -369,7 +369,7 @@ impl BlockCache {
         device.flush()?;
         match failed {
             Some(e) => Err(FsError::Io(e)),
-            None => Ok(())
+            None => Ok(()),
         }
     }
 

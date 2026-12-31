@@ -166,7 +166,11 @@ fn divide(keys: &[Key], old: &[(u32, Key)], room: usize) -> Vec<Node> {
 /// The levels of a tree holding `keys`, leaves first.
 fn layout(tree: &Tree, keys: &[Key], leaf_room: usize, node_room: usize) -> Vec<Vec<Node>> {
     let empty = Vec::new();
-    let mut levels = vec![divide(keys, tree.levels.first().unwrap_or(&empty), leaf_room)];
+    let mut levels = vec![divide(
+        keys,
+        tree.levels.first().unwrap_or(&empty),
+        leaf_room,
+    )];
     while levels.last().unwrap().len() > 1 {
         let below: Vec<Key> = levels.last().unwrap().iter().map(|n| n.first).collect();
         let old = tree.levels.get(levels.len()).unwrap_or(&empty);
@@ -180,17 +184,16 @@ impl AgSpace {
         let agf = read_agf(transaction, sb, agno)?;
         let mut images = BTreeMap::new();
         let mut store = TransactionBlocks::new(transaction, sb, agno);
-        let (bno, by_block) =
-            read_tree(&mut store, sb, agf.block_btree_root(), true, &mut images)?;
+        let (bno, by_block) = read_tree(&mut store, sb, agf.block_btree_root(), true, &mut images)?;
         let (cnt, by_size) =
             read_tree(&mut store, sb, agf.extent_btree_root(), false, &mut images)?;
 
         let mut runs = BTreeMap::new();
         let mut end = 0u64;
         for run in &by_block {
-            if run.len == 0 ||
-                u64::from(run.start) < end ||
-                u64::from(run.start) + u64::from(run.len) > u64::from(sb.sb_agblocks)
+            if run.len == 0
+                || u64::from(run.start) < end
+                || u64::from(run.start) + u64::from(run.len) > u64::from(sb.sb_agblocks)
             {
                 return Err(FsError::corrupt(format!(
                     "group {agno} has an impossible free run {run:?}"
@@ -199,8 +202,8 @@ impl AgSpace {
             end = u64::from(run.start) + u64::from(run.len);
             runs.insert(run.start, run.len);
         }
-        let agreed = by_size.len() == runs.len() &&
-            by_size.iter().all(|r| runs.get(&r.start) == Some(&r.len));
+        let agreed = by_size.len() == runs.len()
+            && by_size.iter().all(|r| runs.get(&r.start) == Some(&r.len));
         if !agreed {
             return Err(FsError::corrupt(format!(
                 "the two free space trees of group {agno} disagree"
@@ -242,7 +245,10 @@ impl AgSpace {
             .next_back()
             .filter(|(&start, &len)| u64::from(start) + u64::from(len) >= end)
             .ok_or_else(|| {
-                FsError::corrupt(format!("blocks {run:?} of group {} are not free", self.agno))
+                FsError::corrupt(format!(
+                    "blocks {run:?} of group {} are not free",
+                    self.agno
+                ))
             })?;
         self.runs.remove(&start);
         if run.start > start {
@@ -279,7 +285,11 @@ impl AgSpace {
             .spare
             .iter()
             .copied()
-            .chain(self.trees.iter().flat_map(|t| t.levels.iter().flatten().map(|n| n.0)))
+            .chain(
+                self.trees
+                    .iter()
+                    .flat_map(|t| t.levels.iter().flatten().map(|n| n.0)),
+            )
             .any(|b| u64::from(b) >= start && u64::from(b) < end);
         if owned || run.start == 0 {
             return Err(FsError::corrupt(format!(
@@ -419,12 +429,16 @@ impl AgSpace {
         let mut agf = read_agf(transaction, sb, self.agno)?;
         let free: u64 = self.runs.values().map(|&l| u64::from(l)).sum();
         agf.set_free_blocks(
-            u32::try_from(free).map_err(|_| FsError::corrupt("a group has too many free blocks"))?,
+            u32::try_from(free)
+                .map_err(|_| FsError::corrupt("a group has too many free blocks"))?,
         );
         agf.set_longest_free(self.runs.values().copied().max().unwrap_or(0));
         let root = |levels: &[Vec<Node>]| {
             (
-                levels.last().and_then(|l| l[0].block).unwrap_or(NULL_AGBLOCK),
+                levels
+                    .last()
+                    .and_then(|l| l[0].block)
+                    .unwrap_or(NULL_AGBLOCK),
                 levels.len() as u32,
             )
         };
@@ -471,7 +485,9 @@ fn read_tree(
             }
             let level = *height.get_or_insert(node.level());
             if node.level() != level || usize::from(level) >= MAX_LEVELS {
-                return Err(FsError::corrupt("a free space tree has levels out of order"));
+                return Err(FsError::corrupt(
+                    "a free space tree has levels out of order",
+                ));
             }
             if images.insert(block, bytes.clone()).is_some() {
                 return Err(FsError::corrupt(format!(
@@ -565,8 +581,8 @@ fn build_tree(
             }
             next += node.len;
             if crc {
-                let daddr = (u64::from(agno) * u64::from(sb.sb_agblocks) + u64::from(block)) *
-                    (blocksize as u64 / 512);
+                let daddr = (u64::from(agno) * u64::from(sb.sb_agblocks) + u64::from(block))
+                    * (blocksize as u64 / 512);
                 BigEndian::write_u64(&mut b[16..], daddr);
                 LittleEndian::write_u32(&mut b[52..], 0);
                 let sum = Crc::<u32>::new(&CRC_32_ISCSI).checksum(&b);

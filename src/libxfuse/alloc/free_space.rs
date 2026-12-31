@@ -1617,12 +1617,9 @@ impl<'a, B: GroupBlocks> FreeSpace<'a, B> {
             len:   run.len - count,
         });
         let moved = match rest {
-            Some(rest) => {
-                self.runs()?.iter().any(|r| {
-                    (r.len, r.start) < (run.len, run.start) &&
-                        (r.len, r.start) > (rest.len, rest.start)
-                })
-            }
+            Some(rest) => self.runs()?.iter().any(|r| {
+                (r.len, r.start) < (run.len, run.start) && (r.len, r.start) > (rest.len, rest.start)
+            }),
             None => false,
         };
         match rest {
@@ -1679,9 +1676,10 @@ fn reorder_run<B: GroupBlocks>(
         counts.push(held.len());
         runs.extend(held);
     }
-    let at = runs.iter().position(|r| *r == old).ok_or_else(|| {
-        FsError::corrupt(format!("no leaf of the tree holds the run {old:?}"))
-    })?;
+    let at = runs
+        .iter()
+        .position(|r| *r == old)
+        .ok_or_else(|| FsError::corrupt(format!("no leaf of the tree holds the run {old:?}")))?;
     runs.remove(at);
     let at = runs
         .iter()

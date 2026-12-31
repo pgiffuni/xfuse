@@ -11,12 +11,12 @@
 
 use super::{
     alloc::{allocator::allocate_from, free_space::FreeRun},
+    bmbt_rec::BmbtRec,
     btree::crc32c_without_its_own_field,
     da_btree::hashname,
     definitions::{XFS_DIR2_BLOCK_MAGIC, XFS_DIR3_BLOCK_MAGIC},
     dir3_sf::{SfEntry, ShortformDirectory},
     error::{FsError, FsResult},
-    bmbt_rec::BmbtRec,
     inode::RawDinode,
     sb::Sb,
     transaction::Transaction,
@@ -52,9 +52,9 @@ fn extent_of(sb: &Sb, raw: &RawDinode) -> FsResult<BmbtRec> {
     let blocks = u64::from(1u32 << sb.sb_dirblklog);
     match raw.core_extents().as_deref() {
         Some([e])
-            if e.br_startoff == 0 &&
-                e.br_blockcount == blocks &&
-                raw.size() as usize == block_size(sb) =>
+            if e.br_startoff == 0
+                && e.br_blockcount == blocks
+                && raw.size() as usize == block_size(sb) =>
         {
             Ok(*e)
         }
@@ -91,8 +91,8 @@ pub fn store(
     let fsb = match raw.format() {
         FORMAT_LOCAL => {
             // The entry count of a shortform directory is one byte.
-            if dir.entries.len() <= usize::from(u8::MAX) &&
-                raw.set_data_bytes(&dir.serialize()).is_ok()
+            if dir.entries.len() <= usize::from(u8::MAX)
+                && raw.set_data_bytes(&dir.serialize()).is_ok()
             {
                 raw.finalise();
                 return Ok(());

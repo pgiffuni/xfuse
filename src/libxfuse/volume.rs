@@ -105,8 +105,8 @@ use super::{
     error::{no_entry, FsError, FsResult},
     filemap::FileMap,
     inode::RawDinode,
-    sb::Sb,
     log::{XlogRecHeader, XLOG_HEADER_MAGIC_NUM},
+    sb::Sb,
     transaction::{CommitMode, Transaction, TransactionContext},
 };
 use crate::libxfuse::{
@@ -387,7 +387,11 @@ impl Volume {
             if superblock.version() == 5 {
                 CommitMode::Journal
             } else {
-                eprintln!("warning: journaling requested but this is a version {} file system; running without the journal", superblock.version());
+                eprintln!(
+                    "warning: journaling requested but this is a version {} file system; running \
+                     without the journal",
+                    superblock.version()
+                );
                 CommitMode::Direct
             }
         } else if writable {
@@ -700,7 +704,8 @@ impl State {
             !data.is_empty()
         });
         if oi.staged_writes.is_empty() {
-            self.reserved_blocks.release(std::mem::take(&mut oi.reserved));
+            self.reserved_blocks
+                .release(std::mem::take(&mut oi.reserved));
         }
     }
 
@@ -729,7 +734,8 @@ impl State {
         }
         if let Some(oi) = self.open_files.get_mut(&ino) {
             oi.staged_writes.clear();
-            self.reserved_blocks.release(std::mem::take(&mut oi.reserved));
+            self.reserved_blocks
+                .release(std::mem::take(&mut oi.reserved));
         }
         if let Err(e) = self.reclaim(ino) {
             warn!("inode {ino}: freeing it failed: {e}");
@@ -794,13 +800,7 @@ impl State {
     /// if it was modified, then the inode with new times.
     fn change_file<F>(&mut self, ino: u64, change: F) -> FsResult<()>
     where
-        F: FnOnce(
-            &mut Transaction<'_>,
-            &Sb,
-            &mut RawDinode,
-            &mut FileMap,
-            u32,
-        ) -> FsResult<()>,
+        F: FnOnce(&mut Transaction<'_>, &Sb, &mut RawDinode, &mut FileMap, u32) -> FsResult<()>,
     {
         let sb = self.sb;
         let xfs_ino = self.xfs_ino(ino);
@@ -1041,25 +1041,27 @@ impl State {
         let keep_size = mode & FALLOC_FL_KEEP_SIZE != 0;
         let punch = mode & FALLOC_FL_PUNCH_HOLE != 0;
         let zero = mode & FALLOC_FL_ZERO_RANGE != 0;
-        if mode &
-            (FALLOC_FL_COLLAPSE_RANGE |
-                FALLOC_FL_INSERT_RANGE |
-                FALLOC_FL_UNSHARE_RANGE |
-                FALLOC_FL_WRITE_ZEROES) !=
-            0
+        if mode
+            & (FALLOC_FL_COLLAPSE_RANGE
+                | FALLOC_FL_INSERT_RANGE
+                | FALLOC_FL_UNSHARE_RANGE
+                | FALLOC_FL_WRITE_ZEROES)
+            != 0
         {
             return refuse(libc::ENOTSUP, "an unsupported fallocate mode");
         }
         if punch && (!keep_size || zero) {
-            return refuse(libc::EINVAL, "punching a hole must keep the size and nothing else");
+            return refuse(
+                libc::EINVAL,
+                "punching a hole must keep the size and nothing else",
+            );
         }
         let oi = self
             .open_files
             .get(&ino)
             .ok_or_else(|| no_entry(b"an inode the kernel has not looked up"))?;
         let format = oi.dinode.di_core.di_format;
-        if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) ||
-            oi.dinode.is_realtime()
+        if !matches!(format, XfsDinodeFmt::Extents | XfsDinodeFmt::Btree) || oi.dinode.is_realtime()
         {
             return refuse(libc::ENOTSUP, "fallocate on this kind of file");
         }
@@ -1630,7 +1632,6 @@ impl Filesystem for Volume {
             }
         };
 
-
         let dir_type = match file_type {
             x if x == libc::S_IFBLK as u32 => XFS_DIR3_FT_BLKDEV,
             x if x == libc::S_IFCHR as u32 => XFS_DIR3_FT_CHRDEV,
@@ -1972,7 +1973,6 @@ impl Filesystem for Volume {
             }
         };
 
-
         let mut parent_dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
             Err(e) => {
@@ -2272,13 +2272,10 @@ impl Filesystem for Volume {
 
         // Refuse to move a directory into itself.
         if parent != newparent {
-            let moving = s
-                .open_files
-                .get_mut(&u64::from(parent))
-                .and_then(|oi| {
-                    let dir = oi.dinode.get_dir(s.device.by_ref(), &sb);
-                    dir.lookup(s.device.by_ref(), &sb, name).ok()
-                });
+            let moving = s.open_files.get_mut(&u64::from(parent)).and_then(|oi| {
+                let dir = oi.dinode.get_dir(s.device.by_ref(), &sb);
+                dir.lookup(s.device.by_ref(), &sb, name).ok()
+            });
             if let Some(moving) = moving {
                 match s.is_within(dst_parent_ino, moving) {
                     Ok(false) => {}
@@ -2321,9 +2318,7 @@ impl Filesystem for Volume {
             }
         };
 
-
-        let mut src_dir = match dir_store::load(&mut tx, &sb, &src_parent_raw)
-        {
+        let mut src_dir = match dir_store::load(&mut tx, &sb, &src_parent_raw) {
             Ok(d) => d,
             Err(e) => {
                 tx.abort();
@@ -2361,7 +2356,6 @@ impl Filesystem for Volume {
                 return;
             }
         };
-
 
         let same_parent = src_parent_offset == dst_parent_offset;
         let mut dst_dir = if same_parent {
@@ -2496,7 +2490,11 @@ impl Filesystem for Volume {
 
         let mut victim = None;
         if let Some((old_ino, mut raw, old_is_dir)) = replaced {
-            let nlink = if old_is_dir { 0 } else { raw.nlink().saturating_sub(1) };
+            let nlink = if old_is_dir {
+                0
+            } else {
+                raw.nlink().saturating_sub(1)
+            };
             raw.set_nlink(nlink);
             raw.set_ctime(now);
             raw.finalise();
@@ -2511,7 +2509,9 @@ impl Filesystem for Volume {
             // 5. Update the single parent directory (remove old name, add new name)
             src_parent_raw.set_mtime(now);
             src_parent_raw.set_ctime(now);
-            if let Err(e) = dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &dst_dir) {
+            if let Err(e) =
+                dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &dst_dir)
+            {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -2525,7 +2525,9 @@ impl Filesystem for Volume {
             // 5. Update source parent
             src_parent_raw.set_mtime(now);
             src_parent_raw.set_ctime(now);
-            if let Err(e) = dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &src_dir) {
+            if let Err(e) =
+                dir_store::store(&mut tx, &sb, &mut src_parent_raw, src_parent_ino, &src_dir)
+            {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -2539,7 +2541,9 @@ impl Filesystem for Volume {
             // 6. Update destination parent
             dst_parent_raw.set_mtime(now);
             dst_parent_raw.set_ctime(now);
-            if let Err(e) = dir_store::store(&mut tx, &sb, &mut dst_parent_raw, dst_parent_ino, &dst_dir) {
+            if let Err(e) =
+                dir_store::store(&mut tx, &sb, &mut dst_parent_raw, dst_parent_ino, &dst_dir)
+            {
                 tx.abort();
                 reply.error(e.to_errno());
                 return;
@@ -2652,7 +2656,6 @@ impl Filesystem for Volume {
                 return;
             }
         };
-
 
         let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
@@ -2875,7 +2878,6 @@ impl Filesystem for Volume {
                 return;
             }
         };
-
 
         let mut dir = match dir_store::load(&mut tx, &sb, &parent_raw) {
             Ok(d) => d,
@@ -3206,9 +3208,9 @@ impl Filesystem for Volume {
                 // stops a `chmod` from turning a file into a directory.
                 // FreeBSD reserves the sticky bit on non-directories for root.
                 #[cfg(target_os = "freebsd")]
-                if m as u32 & 0o1000 != 0 &&
-                    current_type != S_IFDIR as u32 &&
-                    req.uid().is_some_and(|u| u != 0)
+                if m as u32 & 0o1000 != 0
+                    && current_type != S_IFDIR as u32
+                    && req.uid().is_some_and(|u| u != 0)
                 {
                     return reply.error(Errno::from_i32(libc::EFTYPE));
                 }
