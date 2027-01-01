@@ -684,7 +684,7 @@ impl State {
             let excess = oi.reserved.saturating_sub(needed);
             oi.reserved -= excess;
             self.reserved_blocks.release(excess);
-            if failed.is_empty() {
+            if true {
                 oi.delayed.take_dirty();
             }
             oi.staged_writes = failed;
